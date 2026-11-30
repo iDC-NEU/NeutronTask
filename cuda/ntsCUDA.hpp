@@ -74,6 +74,14 @@ void ResetDevice();
 //add by fuzb
 void cudaSetUsingDevice(int device_id);
 
+#if CUDA_ENABLE
+void graph_chunk_spmm(const float *input, float *output,
+                      const float *weights, const int32_t *offsets,
+                      const int32_t *indices, int64_t output_rows,
+                      int64_t source_rows, int64_t edges, int64_t feature_size,
+                      cudaStream_t stream);
+#endif
+
 class deviceCSC{
 public:
 VertexId_CUDA* column_offset;

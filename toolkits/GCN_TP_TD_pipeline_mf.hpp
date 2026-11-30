@@ -1,0 +1,347 @@
+#pragma once
+
+#include "core/neutronstar.hpp"
+#include "core/GraphChunkCUDA.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <future>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <unordered_set>
+
+// Subgraph fusion for the decoupled GCN training path. A fused group owns a
+// contiguous range of the reordered input partitions. Cross-group edges follow
+// the base pipeline's induced-subgraph semantics; edges inside a group are kept.
+class GCN_TP_TD_pipeline_mf_impl {
+  struct Group {
+    int first;
+    int last;
+    int64_t vertices;
+    int64_t edges;
+    int64_t boundary;
+  };
+
+  Graph<Empty> *graph;
+  FullyRepGraph *full_rep_graph = nullptr;
+  GNNDatum *gnndatum = nullptr;
+  std::vector<Parameter *> P;
+  int iterations;
+  int num_devices;
+  int num_pipelines;
+  int K;
+  std::vector<int64_t> offsets_;
+  std::vector<Group> groups_;
+  int64_t input_dim_ = 0;
+  int64_t output_dim_ = 0;
+  int p_devices_ = 0;
+  size_t memory_budget_ = 0;
+
+  static int32_t checked_index(int64_t value) {
+    TORCH_CHECK(value >= 0 && value <= std::numeric_limits<int32_t>::max(),
+                "Fused GraphChunk exceeds int32 CUDA indexing");
+    return static_cast<int32_t>(value);
+  }
+
+  void read_partitions() {
+    auto path = graph->config->edge_file;
+    auto slash = path.find_last_of('/');
+    path = (slash == std::string::npos ? "." : path.substr(0, slash)) +
+           "/split_edge/partition.info";
+    std::ifstream input(path);
+    TORCH_CHECK(input, "Subgraph fusion requires partition metadata: ", path);
+    offsets_.push_back(0);
+    int id;
+    int64_t count;
+    while (input >> id >> count) {
+      TORCH_CHECK(id == static_cast<int>(offsets_.size()) - 1 && count > 0,
+                  "Invalid partition record in ", path);
+      offsets_.push_back(offsets_.back() + count);
+    }
+    TORCH_CHECK(input.eof() && offsets_.size() == static_cast<size_t>(num_pipelines + 1) &&
+                offsets_.back() == static_cast<int64_t>(graph->vertices),
+                "Partitions must match PIPELINENUM and cover all vertices: ", path);
+  }
+
+  Group measure(int first, int last) const {
+    const int64_t begin = offsets_[first];
+    const int64_t end = offsets_[last];
+    std::unordered_set<VertexId> boundary;
+    int64_t edges = 0;
+    for (int64_t dst = begin; dst < end; ++dst) {
+      for (int64_t e = full_rep_graph->column_offset[dst];
+           e < full_rep_graph->column_offset[dst + 1]; ++e) {
+        auto src = full_rep_graph->row_indices[e];
+        if (src >= begin && src < end) ++edges;
+        else boundary.insert(src);
+      }
+    }
+    return {first, last, end - begin, edges,
+            static_cast<int64_t>(boundary.size())};
+  }
+
+  bool fits(const Group &group) const {
+    // CSC and CSR use int32 indices and FP32 weights. Reserve space for both
+    // layouts, three propagation states, and temporary CUDA/autograd buffers.
+    if (group.vertices > std::numeric_limits<int32_t>::max() ||
+        group.edges > std::numeric_limits<int32_t>::max()) return false;
+    const long double topology = 16.0L * group.edges +
+                                 8.0L * (group.vertices + 1);
+    const long double p_state = 4.0L * group.vertices *
+        ((output_dim_ + p_devices_ - 1) / p_devices_) * 4;
+    const long double t_state = 4.0L * group.vertices *
+        (input_dim_ + 2 * output_dim_ + graph->gnnctx->layer_size[1]);
+    return topology + p_state < memory_budget_ && t_state < memory_budget_;
+  }
+
+  double gain(const Group &left, const Group &right,
+              const Group &merged) const {
+    // Eq. (4): saved boundary embedding bytes minus replicated topology and
+    // the extra gather/scatter for the distributed output-class loss.
+    const double saved = 4.0 * K * output_dim_ *
+        (left.boundary + right.boundary - merged.boundary);
+    const double topology = 8.0 * (p_devices_ - 1) * merged.edges;
+    const double gpu_comm = 8.0 * merged.vertices * output_dim_;
+    return saved - topology - gpu_comm;
+  }
+
+  void choose_groups() {
+    groups_.clear();
+    for (int i = 0; i < num_pipelines; ++i) {
+      groups_.push_back(measure(i, i + 1));
+      TORCH_CHECK(fits(groups_.back()), "Partition ", i,
+                  " exceeds the MF memory/index budget");
+    }
+    while (groups_.size() > 1) {
+      double best = 0;
+      size_t best_index = groups_.size();
+      Group best_group{};
+      for (size_t i = 0; i + 1 < groups_.size(); ++i) {
+        auto candidate = measure(groups_[i].first, groups_[i + 1].last);
+        if (!fits(candidate)) continue;
+        auto benefit = gain(groups_[i], groups_[i + 1], candidate);
+        if (benefit > best) {
+          best = benefit;
+          best_index = i;
+          best_group = candidate;
+        }
+      }
+      if (best_index == groups_.size()) break;
+      groups_[best_index] = best_group;
+      groups_.erase(groups_.begin() + best_index + 1);
+      std::cout << "MFFusion merge=" << best_group.first << ':' << best_group.last
+                << " net_saved_bytes=" << static_cast<int64_t>(best) << std::endl;
+    }
+    for (const auto &group : groups_)
+      std::cout << "MFFusion group=" << group.first << ':' << group.last
+                << " vertices=" << group.vertices << " internal_edges=" << group.edges
+                << " boundary_vertices=" << group.boundary << std::endl;
+  }
+
+  GraphChunkSparseBlock build_block(const Group &group) const {
+    const int64_t begin = offsets_[group.first];
+    const int64_t end = offsets_[group.last];
+    std::vector<int32_t> csc(group.vertices + 1, 0);
+    std::vector<int32_t> rows;
+    std::vector<float> weights;
+    std::vector<int32_t> csr(group.vertices + 1, 0);
+    rows.reserve(group.edges);
+    weights.reserve(group.edges);
+    for (int64_t dst = begin; dst < end; ++dst) {
+      for (int64_t e = full_rep_graph->column_offset[dst];
+           e < full_rep_graph->column_offset[dst + 1]; ++e) {
+        auto src = full_rep_graph->row_indices[e];
+        if (src < begin || src >= end) continue;
+        rows.push_back(checked_index(src - begin));
+        auto dst_degree = full_rep_graph->column_offset[dst + 1] -
+                          full_rep_graph->column_offset[dst];
+        auto src_degree = full_rep_graph->column_offset[src + 1] -
+                          full_rep_graph->column_offset[src];
+        weights.push_back(1.0f / std::sqrt(double(dst_degree) * src_degree));
+        ++csr[src - begin + 1];
+      }
+      csc[dst - begin + 1] = checked_index(rows.size());
+    }
+    TORCH_CHECK(static_cast<int64_t>(rows.size()) == group.edges,
+                "Fusion edge count changed during block construction");
+    for (size_t i = 1; i < csr.size(); ++i) csr[i] += csr[i - 1];
+    std::vector<int32_t> columns(rows.size());
+    std::vector<float> reverse_weights(weights.size());
+    auto cursor = csr;
+    for (int32_t dst = 0; dst < group.vertices; ++dst) {
+      for (int32_t e = csc[dst]; e < csc[dst + 1]; ++e) {
+        auto slot = cursor[rows[e]]++;
+        columns[slot] = dst;
+        reverse_weights[slot] = weights[e];
+      }
+    }
+    auto ints = torch::TensorOptions().dtype(torch::kInt32);
+    auto floats = torch::TensorOptions().dtype(torch::kFloat32);
+    auto int_tensor = [&](std::vector<int32_t> &data) {
+      if (data.empty()) return torch::empty({0}, ints);
+      return torch::from_blob(data.data(), {static_cast<int64_t>(data.size())}, ints).clone();
+    };
+    auto float_tensor = [&](std::vector<float> &data) {
+      if (data.empty()) return torch::empty({0}, floats);
+      return torch::from_blob(data.data(), {static_cast<int64_t>(data.size())}, floats).clone();
+    };
+    return {int_tensor(csc), int_tensor(rows), float_tensor(weights),
+            int_tensor(csr), int_tensor(columns), float_tensor(reverse_weights)};
+  }
+
+  void train_groups() {
+    std::vector<GraphChunkSparseBlock> blocks;
+    blocks.reserve(groups_.size());
+    for (const auto &group : groups_) blocks.push_back(build_block(group));
+    auto feature = torch::from_blob(gnndatum->local_feature,
+        {static_cast<int64_t>(graph->vertices), input_dim_}, torch::kFloat32);
+    auto labels = torch::from_blob(gnndatum->local_label,
+        {static_cast<int64_t>(graph->vertices)}, torch::kInt64);
+    auto masks = torch::from_blob(gnndatum->local_mask,
+        {static_cast<int64_t>(graph->vertices)}, torch::kInt32);
+    int64_t train_total = masks.eq(0).sum().item<int64_t>();
+    TORCH_CHECK(train_total > 0, "MF requires training vertices");
+    std::mt19937 shuffle(0);
+    std::vector<size_t> order(groups_.size());
+    std::iota(order.begin(), order.end(), 0);
+    for (int epoch = 0; epoch < iterations; ++epoch) {
+      std::shuffle(order.begin(), order.end(), shuffle);
+      for (auto *parameter : P) parameter->zero_grad();
+      double correct[3] = {0, 0, 0};
+      double counts[3] = {0, 0, 0};
+      auto start = std::chrono::steady_clock::now();
+      for (auto group_index : order) {
+        const auto &group = groups_[group_index];
+        auto first = offsets_[group.first];
+        const auto &block = blocks[group_index];
+        auto encoded = feature.narrow(0, first, group.vertices).to(
+            torch::Device(torch::kCUDA, 0));
+        for (auto *parameter : P)
+          encoded = torch::relu(parameter->forward(encoded));
+        const bool grad_enabled = torch::GradMode::is_enabled();
+        std::vector<std::future<torch::Tensor>> workers;
+        int64_t classes = encoded.size(1);
+        for (int device = 1; device <= p_devices_; ++device) {
+          int64_t begin = classes * (device - 1) / p_devices_;
+          int64_t width = classes * device / p_devices_ - begin;
+          workers.emplace_back(std::async(std::launch::async,
+              [&, device, begin, width, grad_enabled]() {
+                torch::AutoGradMode grad_mode(grad_enabled);
+                c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
+                auto local = block.to(torch::Device(torch::kCUDA, device));
+                auto slice = encoded.narrow(1, begin, width).contiguous().to(
+                    torch::Device(torch::kCUDA, device));
+                for (int layer = 0; layer < K; ++layer)
+                  slice = local.propagate(slice);
+                return slice.to(torch::Device(torch::kCUDA, 0));
+              }));
+        }
+        std::vector<torch::Tensor> pieces;
+        for (auto &worker : workers) pieces.push_back(worker.get());
+        auto logits = torch::cat(pieces, 1);
+        auto group_labels = labels.narrow(0, first, group.vertices).to(
+            torch::Device(torch::kCUDA, 0));
+        auto group_masks = masks.narrow(0, first, group.vertices).to(
+            torch::Device(torch::kCUDA, 0));
+        for (int split = 0; split < 3; ++split) {
+          auto selected = group_masks.eq(split).nonzero().view({-1});
+          counts[split] += selected.numel();
+          if (selected.numel())
+            correct[split] += logits.index_select(0, selected).argmax(1)
+                .eq(group_labels.index_select(0, selected)).sum().item<int64_t>();
+        }
+        auto selected = group_masks.eq(0).nonzero().view({-1});
+        if (selected.numel()) {
+          auto loss = torch::nll_loss(logits.index_select(0, selected).log_softmax(1),
+                                      group_labels.index_select(0, selected), {},
+                                      torch::Reduction::Sum) / train_total;
+          loss.backward();
+        }
+      }
+      for (auto *parameter : P) {
+        TORCH_CHECK(parameter->W.grad().defined(), "MF parameter gradient missing");
+        parameter->reset_gradient(parameter->W.grad());
+        parameter->learnG_with_decay_Adam();
+        parameter->next();
+      }
+      for (int device = 0; device < num_devices; ++device) {
+        c10::cuda::CUDAGuard guard(device);
+        CHECK_CUDA_RESULT(cudaDeviceSynchronize());
+      }
+      double seconds = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - start).count();
+      std::cout << "GNNmini::Running.MF.Epoch[" << epoch << "]:Times["
+                << seconds << "(s)] train=" << correct[0] / counts[0]
+                << " val=" << (counts[1] ? correct[1] / counts[1] : 0)
+                << " test=" << (counts[2] ? correct[2] / counts[2] : 0)
+                << std::endl;
+    }
+  }
+
+public:
+  GCN_TP_TD_pipeline_mf_impl(Graph<Empty> *input_graph, int epochs)
+      : graph(input_graph), iterations(epochs),
+        num_devices(input_graph->config->gpu_num),
+        num_pipelines(input_graph->config->pipeline_num),
+        K(input_graph->config->K) {
+    if (num_devices == -1) CHECK_CUDA_RESULT(cudaGetDeviceCount(&num_devices));
+    graph->init_gnnctx(graph->config->layer_string);
+    graph->init_rtminfo();
+  }
+
+  void init_graph() {
+    full_rep_graph = new FullyRepGraph(graph);
+    full_rep_graph->GenerateAll();
+    full_rep_graph->SyncAndLog("read_finish");
+  }
+
+  void init_nn() {
+    TORCH_CHECK(full_rep_graph, "MF graph must be initialized before features");
+    TORCH_CHECK(torch::cuda::is_available(), "MF requires CUDA");
+    gnndatum = new GNNDatum(graph->gnnctx, graph);
+    if (graph->config->feature_file == "random") {
+      gnndatum->random_generate();
+    } else {
+      gnndatum->readFeature_Label_Mask(graph->config->feature_file,
+                                      graph->config->label_file,
+                                      graph->config->mask_file);
+    }
+    const auto &layers = graph->gnnctx->layer_size;
+    for (size_t i = 0; i + 1 < layers.size(); ++i) {
+      auto *parameter = new Parameter(layers[i], layers[i + 1],
+          graph->config->learn_rate, 0.9, 0.999, 1e-9,
+          graph->config->weight_decay);
+      parameter->init_parameter();
+      parameter->set_decay(graph->config->decay_rate, graph->config->decay_epoch);
+      parameter->to(torch::Device(torch::kCUDA, 0));
+      parameter->Adam_to_GPU();
+      P.push_back(parameter);
+    }
+  }
+
+  void run() {
+    TORCH_CHECK(graph->partitions == 1 && graph->config->with_cuda,
+                "MF requires one MPI rank and PROC_CUDA:1");
+    TORCH_CHECK(num_pipelines > 0 && iterations > 0 && num_devices >= 3 && K > 0 &&
+                static_cast<int>(P.size()) == K,
+                "MF requires EPOCHS and PIPELINENUM > 0, GPUNUM >= 3, "
+                "and K equal to the number of NN layers");
+    p_devices_ = num_devices - 1;
+    input_dim_ = graph->gnnctx->layer_size.front();
+    output_dim_ = graph->gnnctx->layer_size.back();
+    TORCH_CHECK(output_dim_ >= p_devices_, "MF needs at least one feature per P GPU");
+    size_t least_free = std::numeric_limits<size_t>::max();
+    for (int device = 0; device < num_devices; ++device) {
+      c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
+      size_t free_bytes, total_bytes;
+      CHECK_CUDA_RESULT(cudaMemGetInfo(&free_bytes, &total_bytes));
+      least_free = std::min(least_free, free_bytes);
+    }
+    memory_budget_ = least_free * 8 / 10;
+    read_partitions();
+    choose_groups();
+    train_groups();
+  }
+};

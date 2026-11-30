@@ -35,6 +35,7 @@ Copyright (c) 2021-2022 Qiange Wang, Northeastern University
 #include "GCN_CPU_decoupled.hpp"
 #include "GCN_TP_TD_wopipeline.hpp"
 #include "GCN_TP_TD_pipeline.hpp"
+#include "GCN_TP_TD_pipeline_mf.hpp"
 #include "APPNP_Double_Decouple_caching.hpp"
 #include "GAT_Double_Decouple_pipeline.hpp"
 #endif
@@ -234,6 +235,13 @@ int main(int argc, char **argv) {
     ntsAPPNPGPUs->init_graph();
     ntsAPPNPGPUs->init_nn();
     ntsAPPNPGPUs->run();
+  } else if (graph->config->algorithm == std::string("GCNTPTDpipelineMF")) {
+    graph->load_directed(graph->config->edge_file, graph->config->vertices);
+    graph->generate_backward_structure();
+    GCN_TP_TD_pipeline_mf_impl model(graph, iterations);
+    model.init_graph();
+    model.init_nn();
+    model.run();
   } else if (graph->config->algorithm == std::string("APPNPDoubleDecoupleCaching")) {
     graph->load_directed(graph->config->edge_file, graph->config->vertices);
     graph->generate_backward_structure();

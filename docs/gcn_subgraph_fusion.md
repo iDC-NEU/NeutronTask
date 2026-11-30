@@ -1,0 +1,38 @@
+# GCN subgraph fusion
+
+`GCNTPTDpipelineMF` is the training entry in
+`toolkits/GCN_TP_TD_pipeline_mf.hpp`. For example:
+
+```sh
+OMP_NUM_THREADS=4 mpiexec -np 1 ./build/nts \
+  configs/gcn_tp_td_pipeline_mf_products_4gpu.cfg
+```
+
+For a short three-GPU check, use
+`configs/gcn_tp_td_pipeline_mf_cora_smoke.cfg` instead.
+
+The input graph and feature, label, and mask files must use the same reordered
+vertex IDs. `<edge-directory>/split_edge/partition.info` supplies the original
+contiguous partitions; `PIPELINENUM` must equal its record count. At least
+three visible GPUs are required. GPU 0 runs the T layers and optimizer; GPUs
+1 through `GPUNUM-1` each hold the fused group's topology and propagate a
+disjoint output-feature slice. The logits are gathered on GPU 0 for the loss.
+Autograd sends feature gradients back through the P GPUs. Each epoch shuffles
+the fixed fused-group order.
+
+Preprocessing greedily merges adjacent partitions while the estimated benefit
+is positive. The estimate is saved boundary-embedding bytes minus replicated
+topology bytes and output-logit/gradient communication bytes. Its memory check
+uses 80% of the least free GPU memory and includes CSC/CSR topology plus
+estimated T/P activations; it is a conservative estimate, not an allocator
+guarantee. The `MFFusion` log lists the selected groups and estimated savings.
+Topology is built once before the timed training epochs.
+
+Like the current `GCNTPTDpipeline` baseline, each fused group uses only edges
+whose endpoints are both in that group. An edge between two original partitions
+becomes available when those partitions are fused; edges between fused groups
+remain excluded. This entry does not implement the paper's cross-group cached
+neighbor reuse, zero-copy transfers, or OGA. Its `MF.Epoch` time covers
+feature/topology uploads, forward, backward, optimizer, and synchronization,
+but excludes graph construction and fusion selection. Compare model outputs
+and timing only against a baseline with the same propagation graph and timer.

@@ -26,6 +26,8 @@ Copyright (c) 2023-2024 Zhenbo Fu, Northeastern University
 #include "core/ntsDataloador.hpp"
 #include "core/NtsScheduler.hpp"
 #include <c10/cuda/CUDAStream.h>
+#include <ATen/TensorIndexing.h>
+#include <c10/cuda/CUDAGuard.h>
 
 
 class SubgraphSegment
@@ -1622,6 +1624,43 @@ public:
 class GraphChunk
 {
 public:
+    static torch::Tensor spmm_csc(const torch::Tensor &input,
+                                   const torch::Tensor &column_offset,
+                                   const torch::Tensor &row_indices,
+                                   const torch::Tensor &weights) {
+        TORCH_CHECK(input.is_cuda() && input.scalar_type() == torch::kFloat32 &&
+                    input.dim() == 2, "GraphChunk SpMM expects a CUDA float32 matrix");
+        TORCH_CHECK(column_offset.dim() == 1 && column_offset.numel() >= 1 &&
+                    row_indices.dim() == 1 && weights.dim() == 1 &&
+                    row_indices.numel() == weights.numel(), "Invalid GraphChunk compressed topology");
+        TORCH_CHECK(column_offset.scalar_type() == torch::kInt32 &&
+                    row_indices.scalar_type() == torch::kInt32 &&
+                    weights.scalar_type() == torch::kFloat32,
+                    "GraphChunk topology expects int32 indices and float32 weights");
+        TORCH_CHECK(column_offset.device() == input.device() &&
+                    row_indices.device() == input.device() && weights.device() == input.device() &&
+                    column_offset.is_contiguous() && row_indices.is_contiguous() && weights.is_contiguous(),
+                    "GraphChunk topology must be contiguous on the input device");
+        c10::cuda::CUDAGuard guard(input.device());
+        auto contiguous = input.contiguous();
+        auto stream = c10::cuda::getCurrentCUDAStream(input.get_device());
+        contiguous.record_stream(stream.unwrap());
+        auto output = torch::empty({column_offset.numel() - 1, input.size(1)}, input.options());
+        graph_chunk_spmm(contiguous.data_ptr<float>(), output.data_ptr<float>(), weights.data_ptr<float>(),
+                         column_offset.data_ptr<int32_t>(), row_indices.data_ptr<int32_t>(),
+                         output.size(0), input.size(0), row_indices.numel(), output.size(1),
+                         stream.stream());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return output;
+    }
+
+    static torch::Tensor spmm_csr(const torch::Tensor &gradient,
+                                   const torch::Tensor &row_offset,
+                                   const torch::Tensor &column_indices,
+                                   const torch::Tensor &weights) {
+        return spmm_csc(gradient, row_offset, column_indices, weights);
+    }
+
     Cuda_Stream* cs;
     Cuda_Stream* cs0;
     at::cuda::CUDAStream* ts;

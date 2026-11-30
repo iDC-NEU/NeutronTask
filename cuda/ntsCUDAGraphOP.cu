@@ -2,6 +2,11 @@
 #include"cuda_type.h"
 #include "ntsCUDA.hpp"
 
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
 #if CUDA_ENABLE
 #include "ntsCUDAFuseKernel.cuh"
 #include "ntsCUDADistKernel.cuh"
@@ -17,6 +22,141 @@
                __FILE__, __LINE__, cusparseGetErrorString(status), status);    \
        exit(EXIT_FAILURE);                                                     \
     }                                                                          \
+}
+
+struct GraphChunkSpmmKey {
+    const int32_t *offsets;
+    const int32_t *indices;
+    const float *weights;
+    int64_t source_rows;
+    int64_t output_rows;
+    int64_t edges;
+    int64_t feature_size;
+    int device;
+    uintptr_t stream;
+
+    bool operator==(const GraphChunkSpmmKey &other) const {
+        return offsets == other.offsets && indices == other.indices &&
+               weights == other.weights && source_rows == other.source_rows &&
+               output_rows == other.output_rows && edges == other.edges &&
+               feature_size == other.feature_size &&
+               device == other.device;
+    }
+};
+
+struct GraphChunkSpmmKeyHash {
+    size_t operator()(const GraphChunkSpmmKey &key) const {
+        size_t result = std::hash<const void *>{}(key.offsets);
+        result ^= std::hash<const void *>{}(key.indices) << 1;
+        result ^= std::hash<const void *>{}(key.weights) << 2;
+        result ^= std::hash<int64_t>{}(key.source_rows) << 3;
+        result ^= std::hash<int64_t>{}(key.output_rows) << 4;
+        result ^= std::hash<int64_t>{}(key.edges) << 5;
+        result ^= std::hash<int64_t>{}(key.feature_size) << 6;
+        result ^= std::hash<int>{}(key.device) << 7;
+        return result;
+    }
+};
+
+struct GraphChunkSpmmPlan {
+    cusparseHandle_t handle = nullptr;
+    cusparseSpMatDescr_t matrix = nullptr;
+    cusparseDnMatDescr_t input = nullptr;
+    cusparseDnMatDescr_t output = nullptr;
+    void *workspace = nullptr;
+    size_t workspace_size = 0;
+    int device = -1;
+
+    ~GraphChunkSpmmPlan() {
+        if (device >= 0) cudaSetDevice(device);
+        if (workspace) cudaFree(workspace);
+        if (output) cusparseDestroyDnMat(output);
+        if (input) cusparseDestroyDnMat(input);
+        if (matrix) cusparseDestroySpMat(matrix);
+        if (handle) cusparseDestroy(handle);
+    }
+};
+
+struct GraphChunkSpmmCache {
+    std::mutex mutex;
+    std::unordered_map<GraphChunkSpmmKey, std::unique_ptr<GraphChunkSpmmPlan>,
+                       GraphChunkSpmmKeyHash> plans;
+};
+
+GraphChunkSpmmCache &graph_chunk_spmm_cache() {
+    static GraphChunkSpmmCache cache;
+    return cache;
+}
+
+GraphChunkSpmmPlan *get_graph_chunk_spmm_plan(
+        const GraphChunkSpmmKey &key, const float *input, float *output) {
+    auto &cache = graph_chunk_spmm_cache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto found = cache.plans.find(key);
+    if (found != cache.plans.end()) return found->second.get();
+
+    auto plan = std::make_unique<GraphChunkSpmmPlan>();
+    CHECK_CUDA_RESULT(cudaSetDevice(key.device));
+    CHECK_CUSPARSE(cusparseCreate(&plan->handle));
+    CHECK_CUSPARSE(cusparseSetStream(
+        plan->handle, reinterpret_cast<cudaStream_t>(key.stream)));
+    CHECK_CUSPARSE(cusparseCreateCsc(
+        &plan->matrix, key.source_rows, key.output_rows,
+        key.edges, const_cast<int32_t *>(key.offsets), const_cast<int32_t *>(key.indices),
+        const_cast<float *>(key.weights), CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+        CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F));
+    CHECK_CUSPARSE(cusparseCreateDnMat(
+        &plan->input, key.source_rows, key.feature_size, key.feature_size,
+        const_cast<float *>(input), CUDA_R_32F, CUSPARSE_ORDER_ROW));
+    CHECK_CUSPARSE(cusparseCreateDnMat(
+        &plan->output, key.output_rows, key.feature_size, key.feature_size,
+        output, CUDA_R_32F, CUSPARSE_ORDER_ROW));
+    float alpha = 1.0f;
+    float beta = 0.0f;
+    CHECK_CUSPARSE(cusparseSpMM_bufferSize(
+        plan->handle, CUSPARSE_OPERATION_TRANSPOSE,
+        CUSPARSE_OPERATION_NON_TRANSPOSE, &alpha, plan->matrix, plan->input,
+        &beta, plan->output, CUDA_R_32F, CUSPARSE_SPMM_CSR_ALG2,
+        &plan->workspace_size));
+    if (plan->workspace_size) CHECK_CUDA_RESULT(cudaMalloc(&plan->workspace, plan->workspace_size));
+    auto inserted = cache.plans.emplace(key, std::move(plan));
+    return inserted.first->second.get();
+}
+
+void graph_chunk_spmm(const float *input, float *output,
+                      const float *weights, const int32_t *offsets,
+                      const int32_t *indices, int64_t output_rows,
+                      int64_t source_rows, int64_t edges, int64_t feature_size,
+                      cudaStream_t stream) {
+#if CUDA_ENABLE
+    if (output_rows == 0 || feature_size == 0) return;
+    if (source_rows == 0 || edges == 0) {
+        CHECK_CUDA_RESULT(cudaMemsetAsync(
+            output, 0, static_cast<size_t>(output_rows) * feature_size * sizeof(float), stream));
+        return;
+    }
+    int device = -1;
+    CHECK_CUDA_RESULT(cudaGetDevice(&device));
+    GraphChunkSpmmKey key{offsets, indices, weights, source_rows, output_rows,
+                          edges, feature_size, device,
+                          reinterpret_cast<uintptr_t>(stream)};
+    auto *plan = get_graph_chunk_spmm_plan(key, input, output);
+    CHECK_CUSPARSE(cusparseSetStream(plan->handle, stream));
+    CHECK_CUSPARSE(cusparseDnMatSetValues(plan->input, const_cast<float *>(input)));
+    CHECK_CUSPARSE(cusparseDnMatSetValues(plan->output, output));
+    float alpha = 1.0f;
+    float beta = 0.0f;
+    CHECK_CUSPARSE(cusparseSpMM(
+        plan->handle, CUSPARSE_OPERATION_TRANSPOSE,
+        CUSPARSE_OPERATION_NON_TRANSPOSE, &alpha, plan->matrix, plan->input,
+        &beta, plan->output, CUDA_R_32F, CUSPARSE_SPMM_CSR_ALG2,
+        plan->workspace));
+#else
+    (void)input; (void)output; (void)weights; (void)offsets; (void)indices;
+    (void)output_rows; (void)source_rows; (void)edges; (void)feature_size;
+    (void)stream;
+    throw std::runtime_error("CUDA is disabled");
+#endif
 }
 
 
