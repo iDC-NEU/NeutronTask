@@ -123,7 +123,17 @@ public:
         context->save_for_backward({input, attention, row_indices, row_offset,
                                     column_indices, edge_destinations,
                                     csr_edge_ids});
-        return GraphChunk::spmm_csc(input, column_offset, row_indices, attention);
+        c10::cuda::CUDAGuard guard(input.device());
+        auto output = torch::empty({column_offset.numel() - 1, input.size(1)},
+                                   input.options());
+        auto stream = c10::cuda::getCurrentCUDAStream(input.get_device());
+        graph_chunk_attention_spmm(
+            input.data_ptr<float>(), output.data_ptr<float>(),
+            attention.data_ptr<float>(), column_offset.data_ptr<int32_t>(),
+            row_indices.data_ptr<int32_t>(), output.size(0), input.size(1),
+            stream.stream());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return output;
     }
 
     static torch::autograd::variable_list backward(
@@ -132,11 +142,21 @@ public:
         auto saved = context->get_saved_variables();
         auto upstream = gradients[0].contiguous();
         auto csr_weights = saved[1].index_select(0, saved[6].to(torch::kInt64));
-        auto input_gradient = GraphChunk::spmm_csr(
-            upstream, saved[3], saved[4], csr_weights);
-        auto edge_sources = saved[0].index_select(0, saved[2].to(torch::kInt64));
-        auto edge_upstream = upstream.index_select(0, saved[5].to(torch::kInt64));
-        auto attention_gradient = (edge_sources * edge_upstream).sum(1);
+        c10::cuda::CUDAGuard guard(saved[0].device());
+        auto stream = c10::cuda::getCurrentCUDAStream(saved[0].get_device());
+        auto input_gradient = torch::empty_like(saved[0]);
+        graph_chunk_attention_spmm(
+            upstream.data_ptr<float>(), input_gradient.data_ptr<float>(),
+            csr_weights.data_ptr<float>(), saved[3].data_ptr<int32_t>(),
+            saved[4].data_ptr<int32_t>(), input_gradient.size(0),
+            input_gradient.size(1), stream.stream());
+        auto attention_gradient = torch::empty_like(saved[1]);
+        graph_chunk_attention_weight_grad(
+            saved[0].data_ptr<float>(), upstream.data_ptr<float>(),
+            saved[2].data_ptr<int32_t>(), saved[5].data_ptr<int32_t>(),
+            attention_gradient.data_ptr<float>(), saved[1].numel(),
+            saved[0].size(1), stream.stream());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         return {input_gradient, attention_gradient, torch::Tensor(),
                 torch::Tensor(), torch::Tensor(), torch::Tensor(),
                 torch::Tensor(), torch::Tensor()};

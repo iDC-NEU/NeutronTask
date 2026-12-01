@@ -80,6 +80,15 @@ void graph_chunk_spmm(const float *input, float *output,
                       const int32_t *indices, int64_t output_rows,
                       int64_t source_rows, int64_t edges, int64_t feature_size,
                       cudaStream_t stream);
+void graph_chunk_attention_weight_grad(
+    const float *source, const float *destination_gradient,
+    const int32_t *source_rows, const int32_t *destination_rows,
+    float *weight_gradient, int64_t edges, int64_t width,
+    cudaStream_t stream);
+void graph_chunk_attention_spmm(
+    const float *input, float *output, const float *weights,
+    const int32_t *offsets, const int32_t *indices,
+    int64_t output_rows, int64_t width, cudaStream_t stream);
 #endif
 
 class deviceCSC{

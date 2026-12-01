@@ -51,6 +51,9 @@ class GCN_TP_TD_pipeline_mf_impl {
   FullyRepGraph *full_rep_graph = nullptr;
   GNNDatum *gnndatum = nullptr;
   std::vector<Parameter *> P;
+  Parameter *attention_source_ = nullptr;
+  Parameter *attention_destination_ = nullptr;
+  bool gat_mode_ = false;
   int iterations;
   int num_devices;
   int num_pipelines;
@@ -330,7 +333,12 @@ class GCN_TP_TD_pipeline_mf_impl {
         layers.begin() + 1, layers.end(), 0.0L);
     const long double t_state = 4.0L * t_vertices *
         (input_dim_ + 2 * layer_outputs);
-    return topology + p_state < memory_budget_ && t_state < memory_budget_;
+    const long double attention_edges = gat_mode_ ?
+        48.0L * group.incoming_edges : 0.0L;
+    const long double attention_vertices = gat_mode_ ?
+        8.0L * t_vertices * K : 0.0L;
+    return topology + p_state + attention_edges < memory_budget_ &&
+           t_state + attention_vertices < memory_budget_;
   }
 
   void choose_groups() {
@@ -571,6 +579,8 @@ class GCN_TP_TD_pipeline_mf_impl {
         }
         global[dst + 1] = checked_index(global_edge);
       }
+      TORCH_CHECK(global_edge == groups_[destination].incoming_edges,
+                  "Attention CSC does not cover every incoming edge");
       result.global_column_offsets.push_back(global_offsets);
     }
     return result;
@@ -604,12 +614,14 @@ class GCN_TP_TD_pipeline_mf_impl {
     TORCH_CHECK(edges > 0, "MF task sample needs at least one graph edge");
     auto cpu_offsets = torch::empty({vertices + 1}, torch::kInt32);
     auto cpu_rows = torch::empty({edges}, torch::kInt32);
+    auto cpu_destinations = torch::empty({edges}, torch::kInt32);
     auto cpu_weights = torch::empty({edges}, torch::kFloat32);
     auto cpu_reverse_offsets = torch::zeros({vertices + 1}, torch::kInt32);
     auto cpu_columns = torch::empty({edges}, torch::kInt32);
     auto cpu_reverse_weights = torch::empty({edges}, torch::kFloat32);
     auto *offsets = cpu_offsets.data_ptr<int32_t>();
     auto *rows = cpu_rows.data_ptr<int32_t>();
+    auto *destinations = cpu_destinations.data_ptr<int32_t>();
     auto *weights_data = cpu_weights.data_ptr<float>();
     auto *reverse_offsets = cpu_reverse_offsets.data_ptr<int32_t>();
     auto *columns = cpu_columns.data_ptr<int32_t>();
@@ -620,6 +632,7 @@ class GCN_TP_TD_pipeline_mf_impl {
       for (int64_t edge = offsets[dst]; edge < offsets[dst + 1]; ++edge) {
         const auto src = full_rep_graph->row_indices[edge];
         rows[edge] = checked_index(src % vertices);
+        destinations[edge] = checked_index(dst);
         const auto src_degree = full_rep_graph->column_offset[src + 1] -
                                 full_rep_graph->column_offset[src];
         const auto dst_degree = offsets[dst + 1] - offsets[dst];
@@ -639,6 +652,7 @@ class GCN_TP_TD_pipeline_mf_impl {
     auto cuda0 = torch::Device(torch::kCUDA, 0);
     auto csc = cpu_offsets.to(cuda0);
     auto source_rows = cpu_rows.to(cuda0);
+    auto destination_per_edge = cpu_destinations.to(cuda0);
     auto forward_weights = cpu_weights.to(cuda0);
     auto csr = cpu_reverse_offsets.to(cuda0);
     auto destination_rows = cpu_columns.to(cuda0);
@@ -647,9 +661,30 @@ class GCN_TP_TD_pipeline_mf_impl {
                                torch::TensorOptions().device(cuda0));
     auto embedding = torch::rand({vertices, output_dim_},
                                  torch::TensorOptions().device(cuda0));
+    auto sample_attention_spmm = [&](const torch::Tensor &input,
+                                     const torch::Tensor &edge_weights,
+                                     const torch::Tensor &row_offsets,
+                                     const torch::Tensor &indices) {
+      auto output = torch::empty_like(input);
+      graph_chunk_attention_spmm(
+          input.data_ptr<float>(), output.data_ptr<float>(),
+          edge_weights.data_ptr<float>(), row_offsets.data_ptr<int32_t>(),
+          indices.data_ptr<int32_t>(), vertices, output_dim_,
+          c10::cuda::getCurrentCUDAStream(0).stream());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return output;
+    };
     std::vector<torch::Tensor> weights;
     for (auto *parameter : P)
       weights.push_back(parameter->W.detach().clone().set_requires_grad(true));
+    torch::Tensor source_attention_weight;
+    torch::Tensor destination_attention_weight;
+    if (gat_mode_) {
+      source_attention_weight = attention_source_->W.detach().clone()
+          .set_requires_grad(true);
+      destination_attention_weight = attention_destination_->W.detach().clone()
+          .set_requires_grad(true);
+    }
 
     std::vector<double> t_samples, p_samples;
     for (int trial = 0; trial < 4; ++trial) {
@@ -660,27 +695,61 @@ class GCN_TP_TD_pipeline_mf_impl {
         auto value = feature;
         for (const auto &weight : weights)
           value = torch::relu(value.mm(weight));
+        if (gat_mode_) {
+          value.mm(source_attention_weight);
+          value.mm(destination_attention_weight);
+        }
       }
       auto value = feature;
       for (const auto &weight : weights)
         value = torch::relu(value.mm(weight));
-      value.sum().backward();
+      auto task_loss = value.sum();
+      if (gat_mode_)
+        task_loss = task_loss + value.mm(source_attention_weight).sum() +
+                    value.mm(destination_attention_weight).sum();
+      task_loss.backward();
       CHECK_CUDA_RESULT(cudaDeviceSynchronize());
       const auto t_seconds = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - start).count();
       for (auto &weight : weights) weight.grad().zero_();
+      if (gat_mode_) {
+        source_attention_weight.grad().zero_();
+        destination_attention_weight.grad().zero_();
+      }
 
       CHECK_CUDA_RESULT(cudaDeviceSynchronize());
       start = std::chrono::steady_clock::now();
       {
         torch::NoGradGuard no_grad;
         auto propagated = embedding;
+        for (int layer = 0; layer < K; ++layer) {
+          if (gat_mode_) {
+            auto scores = torch::randn({edges, 1},
+                                       torch::TensorOptions().device(cuda0));
+            auto attention = GraphChunkEdgeSoftmax::apply(scores, csc).view({-1});
+            propagated = sample_attention_spmm(
+                propagated, attention, csc, source_rows);
+          } else {
+            propagated = GraphChunk::spmm_csc(
+                propagated, csc, source_rows, forward_weights);
+          }
+        }
+        if (gat_mode_) {
+          auto edge_grad = torch::empty({edges},
+              torch::TensorOptions().device(cuda0));
+          graph_chunk_attention_weight_grad(
+              embedding.data_ptr<float>(), propagated.data_ptr<float>(),
+              source_rows.data_ptr<int32_t>(),
+              destination_per_edge.data_ptr<int32_t>(),
+              edge_grad.data_ptr<float>(), edges, output_dim_,
+              c10::cuda::getCurrentCUDAStream(0).stream());
+          C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
         for (int layer = 0; layer < K; ++layer)
-          propagated = GraphChunk::spmm_csc(
-              propagated, csc, source_rows, forward_weights);
-        for (int layer = 0; layer < K; ++layer)
-          propagated = GraphChunk::spmm_csr(
-              propagated, csr, destination_rows, reverse_weights);
+          propagated = gat_mode_ ? sample_attention_spmm(
+              propagated, reverse_weights, csr, destination_rows) :
+              GraphChunk::spmm_csr(
+                  propagated, csr, destination_rows, reverse_weights);
       }
       CHECK_CUDA_RESULT(cudaDeviceSynchronize());
       const auto p_seconds = std::chrono::duration<double>(
@@ -707,6 +776,417 @@ class GCN_TP_TD_pipeline_mf_impl {
               << " sampled_edges=" << edges << " T=" << t_seconds
               << " P=" << p_seconds << " T_gpus=" << t_devices_
               << " P_gpus=" << p_devices_ << std::endl;
+  }
+
+  void train_gat_groups(
+      const std::vector<std::vector<PairBlock>> &blocks,
+      const std::vector<torch::Tensor> &boundary_indices,
+      const AttentionTopology &attention_topology) {
+    using Slices = std::vector<torch::Tensor>;
+    struct Transformed {
+      std::vector<Slices> features;
+      torch::Tensor source_scores;
+      torch::Tensor destination_scores;
+    };
+    struct TransformShard {
+      Slices features;
+      torch::Tensor source_scores;
+      torch::Tensor destination_scores;
+    };
+    struct DevicePair {
+      GraphChunkSparseBlock topology;
+      torch::Tensor source_rows;
+      torch::Tensor edge_destinations;
+      torch::Tensor destinations;
+      torch::Tensor csr_edge_ids;
+      torch::Tensor global_ids;
+    };
+    struct DeviceTopology {
+      torch::Tensor global_offsets;
+      std::vector<DevicePair> pairs;
+    };
+    struct LayerResult {
+      torch::Tensor output;
+      torch::Tensor own_input;
+      torch::Tensor own_source_scores;
+      torch::Tensor own_destination_scores;
+      Slices cross_inputs;
+      Slices cross_source_scores;
+    };
+    auto feature = torch::from_blob(gnndatum->local_feature,
+        {static_cast<int64_t>(graph->vertices), input_dim_}, torch::kFloat32);
+    auto labels = torch::from_blob(gnndatum->local_label,
+        {static_cast<int64_t>(graph->vertices)}, torch::kInt64);
+    auto masks = torch::from_blob(gnndatum->local_mask,
+        {static_cast<int64_t>(graph->vertices)}, torch::kInt32);
+    const auto train_total = masks.eq(0).sum().item<int64_t>();
+    TORCH_CHECK(train_total > 0, "MF GAT requires training vertices");
+    auto transform_group = [&](size_t group_index) {
+      torch::NoGradGuard no_grad;
+      const auto &group = groups_[group_index];
+      const auto first = offsets_[group.first];
+      Transformed result;
+      result.features.resize(t_devices_);
+      result.source_scores = torch::empty({group.vertices, K}, torch::kFloat32);
+      result.destination_scores = torch::empty({group.vertices, K}, torch::kFloat32);
+      std::vector<std::future<TransformShard>> workers;
+      for (int t = 0; t < t_devices_; ++t) {
+        const auto begin = group.vertices * t / t_devices_;
+        const auto end = group.vertices * (t + 1) / t_devices_;
+        if (begin == end) continue;
+        workers.emplace_back(std::async(std::launch::async,
+            [&, t, begin, end, first]() {
+              torch::NoGradGuard no_grad_worker;
+              c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, t));
+              auto encoded = upload_features(feature, first + begin, end - begin, t);
+              for (auto *parameter : P)
+                encoded = torch::relu(encoded.mm(
+                    parameter->W.to(torch::Device(torch::kCUDA, t))));
+              TransformShard shard;
+              shard.source_scores = encoded.mm(attention_source_->W.to(
+                  torch::Device(torch::kCUDA, t))).cpu();
+              shard.destination_scores = encoded.mm(attention_destination_->W.to(
+                  torch::Device(torch::kCUDA, t))).cpu();
+              for (int p = 0; p < p_devices_; ++p) {
+                const auto col = output_dim_ * p / p_devices_;
+                const auto width = output_dim_ * (p + 1) / p_devices_ - col;
+                shard.features.push_back(encoded.narrow(1, col, width).contiguous());
+              }
+              return shard;
+            }));
+      }
+      int worker = 0;
+      for (int t = 0; t < t_devices_; ++t) {
+        const auto begin = group.vertices * t / t_devices_;
+        const auto end = group.vertices * (t + 1) / t_devices_;
+        if (begin == end) continue;
+        auto shard = workers[worker++].get();
+        result.features[t] = std::move(shard.features);
+        result.source_scores.narrow(0, begin, end - begin)
+            .copy_(shard.source_scores);
+        result.destination_scores.narrow(0, begin, end - begin)
+            .copy_(shard.destination_scores);
+      }
+      return result;
+    };
+    auto assemble = [&](const Transformed &transformed, size_t group_index,
+                        int p) {
+      const int device = t_devices_ + p;
+      c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
+      const auto &group = groups_[group_index];
+      const auto width = output_dim_ * (p + 1) / p_devices_ -
+                         output_dim_ * p / p_devices_;
+      auto output = torch::empty({group.vertices, width},
+          torch::TensorOptions().dtype(torch::kFloat32)
+              .device(torch::Device(torch::kCUDA, device)));
+      for (int t = 0; t < t_devices_; ++t) {
+        const auto begin = group.vertices * t / t_devices_;
+        const auto end = group.vertices * (t + 1) / t_devices_;
+        if (begin != end)
+          output.narrow(0, begin, end - begin).copy_(transformed.features[t][p]);
+      }
+      return output;
+    };
+    std::mt19937 shuffle(0);
+    std::vector<size_t> order(groups_.size());
+    std::iota(order.begin(), order.end(), 0);
+    for (int epoch = 0; epoch < iterations; ++epoch) {
+      std::shuffle(order.begin(), order.end(), shuffle);
+      std::vector<size_t> rank(groups_.size());
+      for (size_t step = 0; step < order.size(); ++step) rank[order[step]] = step;
+      std::vector<std::vector<Slices>> cache(
+          groups_.size(), std::vector<Slices>(K, Slices(p_devices_)));
+      std::vector<torch::Tensor> source_score_cache(groups_.size());
+      std::vector<torch::Tensor> source_score_grads(groups_.size());
+      std::vector<torch::Tensor> destination_score_grads(groups_.size());
+      std::vector<std::vector<Slices>> gradients(
+          groups_.size(), std::vector<Slices>(K + 1, Slices(p_devices_)));
+      for (auto *parameter : P) parameter->zero_grad();
+      attention_source_->zero_grad();
+      attention_destination_->zero_grad();
+      auto upload_topology = [&](size_t group_index, int p) {
+        const int device = t_devices_ + p;
+        c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
+        auto gpu = torch::Device(torch::kCUDA, device);
+        DeviceTopology result;
+        result.global_offsets = attention_topology.global_column_offsets[group_index]
+            .to(gpu);
+        result.pairs.resize(blocks[group_index].size());
+        for (size_t b = 0; b < blocks[group_index].size(); ++b) {
+          const auto &pair = blocks[group_index][b];
+          if (rank[pair.source] > rank[group_index]) continue;
+          auto &entry = result.pairs[b];
+          entry.topology = {
+              pair.topology.column_offset.to(gpu),
+              pair.topology.row_indices.to(gpu), {},
+              pair.attention.compact_row_offset.to(gpu),
+              pair.topology.column_indices.to(gpu), {}};
+          entry.source_rows = entry.topology.row_indices.to(torch::kInt64);
+          entry.edge_destinations = pair.attention.edge_destinations.to(gpu);
+          entry.destinations = entry.edge_destinations.to(torch::kInt64);
+          entry.csr_edge_ids = pair.attention.csr_edge_ids.to(gpu);
+          entry.global_ids = pair.attention.global_edge_ids.to(gpu)
+              .to(torch::kInt64);
+        }
+        return result;
+      };
+      auto run_layer = [&](size_t group_index, int layer, int p,
+                           torch::Tensor own_input,
+                           torch::Tensor own_source_scores,
+                           torch::Tensor own_destination_scores,
+                           const DeviceTopology &topology, bool track) {
+        const int device = t_devices_ + p;
+        c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
+        const auto &group = groups_[group_index];
+        if (track) {
+          own_input = own_input.detach().requires_grad_(true);
+          own_source_scores = own_source_scores.detach().requires_grad_(true);
+          own_destination_scores = own_destination_scores.detach().requires_grad_(true);
+        }
+        LayerResult result;
+        result.own_input = own_input;
+        result.own_source_scores = own_source_scores;
+        result.own_destination_scores = own_destination_scores;
+        result.cross_inputs.resize(blocks[group_index].size());
+        result.cross_source_scores.resize(blocks[group_index].size());
+        auto logits = torch::full({groups_[group_index].incoming_edges, 1},
+            -std::numeric_limits<float>::infinity(), own_input.options());
+        for (size_t b = 0; b < blocks[group_index].size(); ++b) {
+          const auto source = blocks[group_index][b].source;
+          if (rank[source] > rank[group_index]) continue;
+          const auto &entry = topology.pairs[b];
+          auto source_scores = source == group_index ? own_source_scores :
+              source_score_cache[source].narrow(1, layer, 1)
+                  .to(torch::Device(torch::kCUDA, device));
+          if (track && source != group_index)
+            source_scores = source_scores.detach().requires_grad_(true);
+          result.cross_source_scores[b] = source == group_index ?
+              torch::Tensor() : source_scores;
+          auto scores = torch::leaky_relu(
+              source_scores.index_select(0, entry.source_rows) +
+              own_destination_scores.index_select(0, entry.destinations), 0.2);
+          logits.index_copy_(0, entry.global_ids, scores);
+        }
+        auto attention = GraphChunkEdgeSoftmax::apply(
+            logits, topology.global_offsets).view({-1});
+        const auto width = own_input.size(1);
+        result.output = torch::zeros({group.vertices, width}, own_input.options());
+        for (size_t b = 0; b < blocks[group_index].size(); ++b) {
+          const auto source = blocks[group_index][b].source;
+          if (rank[source] > rank[group_index]) continue;
+          const auto &entry = topology.pairs[b];
+          auto source_input = source == group_index ? own_input :
+              cache[source][layer][p].to(torch::Device(torch::kCUDA, device));
+          if (track && source != group_index)
+            source_input = source_input.detach().requires_grad_(true);
+          result.cross_inputs[b] = source == group_index ?
+              torch::Tensor() : source_input;
+          auto local_attention = attention.index_select(0, entry.global_ids);
+          result.output = result.output + GraphChunkAttentionPropagation::apply(
+              source_input, local_attention, entry.topology.column_offset,
+              entry.topology.row_indices, entry.topology.row_offset,
+              entry.topology.column_indices,
+              entry.edge_destinations, entry.csr_edge_ids);
+        }
+        return result;
+      };
+      auto add_gradient = [&](size_t group_index, int layer, int p,
+                              const torch::Tensor &value,
+                              const torch::Tensor &indices = torch::Tensor()) {
+        if (!value.defined()) return;
+        auto &target = gradients[group_index][layer][p];
+        if (!target.defined())
+          target = torch::zeros({groups_[group_index].vertices, value.size(1)},
+                                torch::kFloat32);
+        if (indices.defined()) target.index_add_(0, indices, value.cpu());
+        else target.add_(value.cpu());
+      };
+      auto add_score_gradient = [&](std::vector<torch::Tensor> &targets,
+                                    size_t group_index, int layer,
+                                    const torch::Tensor &value,
+                                    const torch::Tensor &indices = torch::Tensor()) {
+        if (!value.defined()) return;
+        auto &target = targets[group_index];
+        if (!target.defined())
+          target = torch::zeros({groups_[group_index].vertices, K},
+                                torch::kFloat32);
+        auto column = target.select(1, layer);
+        if (indices.defined())
+          column.index_add_(0, indices, value.cpu().view({-1}));
+        else column.add_(value.cpu().view({-1}));
+      };
+      double correct[3] = {0, 0, 0};
+      double counts[3] = {0, 0, 0};
+      auto started = std::chrono::steady_clock::now();
+      auto pending = std::async(std::launch::async, transform_group, order.front());
+      for (size_t step = 0; step < order.size(); ++step) {
+        const auto group_index = order[step];
+        const auto &group = groups_[group_index];
+        auto transformed = pending.get();
+        if (step + 1 < order.size())
+          pending = std::async(std::launch::async, transform_group, order[step + 1]);
+        source_score_cache[group_index] = transformed.source_scores
+            .index_select(0, boundary_indices[group_index]);
+        std::vector<torch::Tensor> logits_slices;
+        for (int p = 0; p < p_devices_; ++p) {
+          torch::NoGradGuard no_grad;
+          const int device = t_devices_ + p;
+          c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
+          auto topology = upload_topology(group_index, p);
+          auto own = assemble(transformed, group_index, p);
+          cache[group_index][0][p] = own.index_select(0,
+              boundary_indices[group_index].to(own.device())).cpu();
+          for (int layer = 0; layer < K; ++layer) {
+            auto src = transformed.source_scores.narrow(1, layer, 1)
+                .to(own.device());
+            auto dst = transformed.destination_scores.narrow(1, layer, 1)
+                .to(own.device());
+            own = run_layer(group_index, layer, p, own, src, dst,
+                            topology, false).output;
+            if (layer + 1 < K)
+              cache[group_index][layer + 1][p] = own.index_select(0,
+                  boundary_indices[group_index].to(own.device())).cpu();
+          }
+          logits_slices.push_back(own.to(torch::Device(torch::kCUDA, 0)));
+        }
+        c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, 0));
+        auto logits = torch::cat(logits_slices, 1);
+        const auto first = offsets_[group.first];
+        auto group_labels = labels.narrow(0, first, group.vertices).to(logits.device());
+        auto group_masks = masks.narrow(0, first, group.vertices).to(logits.device());
+        for (int split = 0; split < 3; ++split) {
+          auto selected = group_masks.eq(split).nonzero().view({-1});
+          counts[split] += selected.numel();
+          if (selected.numel())
+            correct[split] += logits.index_select(0, selected).argmax(1)
+                .eq(group_labels.index_select(0, selected)).sum().item<int64_t>();
+        }
+        auto selected = group_masks.eq(0).nonzero().view({-1});
+        if (selected.numel()) {
+          auto leaf = logits.detach().requires_grad_(true);
+          auto loss = torch::nll_loss(leaf.index_select(0, selected).log_softmax(1),
+                                      group_labels.index_select(0, selected), {},
+                                      torch::Reduction::Sum) / train_total;
+          loss.backward();
+          for (int p = 0; p < p_devices_; ++p) {
+            const auto col = output_dim_ * p / p_devices_;
+            const auto width = output_dim_ * (p + 1) / p_devices_ - col;
+            gradients[group_index][K][p] = leaf.grad().narrow(1, col, width)
+                .contiguous().cpu();
+          }
+        }
+      }
+      for (auto step = order.rbegin(); step != order.rend(); ++step) {
+        const auto group_index = *step;
+        const auto &group = groups_[group_index];
+        auto transformed = transform_group(group_index);
+        std::vector<DeviceTopology> backward_topology;
+        for (int p = 0; p < p_devices_; ++p)
+          backward_topology.push_back(upload_topology(group_index, p));
+        for (int layer = K - 1; layer >= 0; --layer) {
+          for (int p = 0; p < p_devices_; ++p) {
+            if (!gradients[group_index][layer + 1][p].defined()) continue;
+            const int device = t_devices_ + p;
+            c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
+            const auto &topology = backward_topology[p];
+            auto own = assemble(transformed, group_index, p);
+            {
+              torch::NoGradGuard no_grad;
+              for (int previous = 0; previous < layer; ++previous) {
+                auto src = transformed.source_scores.narrow(1, previous, 1)
+                    .to(own.device());
+                auto dst = transformed.destination_scores.narrow(1, previous, 1)
+                    .to(own.device());
+                own = run_layer(group_index, previous, p, own, src, dst,
+                                topology, false).output;
+              }
+            }
+            auto src = transformed.source_scores.narrow(1, layer, 1)
+                .to(own.device());
+            auto dst = transformed.destination_scores.narrow(1, layer, 1)
+                .to(own.device());
+            auto result = run_layer(group_index, layer, p, own, src, dst,
+                                    topology, true);
+            if (!result.output.requires_grad()) continue;
+            result.output.backward(gradients[group_index][layer + 1][p]
+                .to(result.output.device()));
+            add_gradient(group_index, layer, p, result.own_input.grad());
+            add_score_gradient(source_score_grads, group_index, layer,
+                               result.own_source_scores.grad());
+            add_score_gradient(destination_score_grads, group_index, layer,
+                               result.own_destination_scores.grad());
+            for (size_t b = 0; b < blocks[group_index].size(); ++b) {
+              const auto source = blocks[group_index][b].source;
+              if (source == group_index || rank[source] > rank[group_index]) continue;
+              add_gradient(source, layer, p, result.cross_inputs[b].grad(),
+                           boundary_indices[source]);
+              add_score_gradient(source_score_grads, source, layer,
+                  result.cross_source_scores[b].grad(), boundary_indices[source]);
+            }
+          }
+        }
+        for (int t = 0; t < t_devices_; ++t) {
+          const auto begin = group.vertices * t / t_devices_;
+          const auto end = group.vertices * (t + 1) / t_devices_;
+          if (begin == end) continue;
+          c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, t));
+          auto encoded = upload_features(feature,
+              offsets_[group.first] + begin, end - begin, t);
+          for (auto *parameter : P)
+            encoded = torch::relu(encoded.mm(
+                parameter->W.to(torch::Device(torch::kCUDA, t))));
+          auto src = encoded.mm(attention_source_->W.to(
+              torch::Device(torch::kCUDA, t)));
+          auto dst = encoded.mm(attention_destination_->W.to(
+              torch::Device(torch::kCUDA, t)));
+          Slices embedding_grads;
+          for (int p = 0; p < p_devices_; ++p) {
+            const auto width = output_dim_ * (p + 1) / p_devices_ -
+                               output_dim_ * p / p_devices_;
+            auto gradient = gradients[group_index][0][p].defined() ?
+                gradients[group_index][0][p].narrow(0, begin, end - begin) :
+                torch::zeros({end - begin, width}, torch::kFloat32);
+            embedding_grads.push_back(gradient.to(encoded.device()));
+          }
+          auto source_grad = source_score_grads[group_index].defined() ?
+              source_score_grads[group_index].narrow(0, begin, end - begin) :
+              torch::zeros({end - begin, K}, torch::kFloat32);
+          auto destination_grad = destination_score_grads[group_index].defined() ?
+              destination_score_grads[group_index].narrow(0, begin, end - begin) :
+              torch::zeros({end - begin, K}, torch::kFloat32);
+          auto surrogate = (encoded * torch::cat(embedding_grads, 1)).sum() +
+              (src * source_grad.to(src.device())).sum() +
+              (dst * destination_grad.to(dst.device())).sum();
+          surrogate.backward();
+        }
+        gradients[group_index].clear();
+        source_score_grads[group_index] = torch::Tensor();
+        destination_score_grads[group_index] = torch::Tensor();
+      }
+      for (auto *parameter : P) {
+        TORCH_CHECK(parameter->W.grad().defined(), "MF GAT T gradient missing");
+        parameter->reset_gradient(parameter->W.grad());
+        parameter->learnG_with_decay_Adam();
+        parameter->next();
+      }
+      for (auto *parameter : {attention_source_, attention_destination_}) {
+        TORCH_CHECK(parameter->W.grad().defined(), "MF GAT attention gradient missing");
+        parameter->reset_gradient(parameter->W.grad());
+        parameter->learnG_with_decay_Adam();
+        parameter->next();
+      }
+      for (int device = 0; device < num_devices; ++device) {
+        c10::cuda::CUDAGuard guard(device);
+        CHECK_CUDA_RESULT(cudaDeviceSynchronize());
+      }
+      const auto seconds = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - started).count();
+      std::cout << "GNNmini::Running.MF.GAT.Epoch[" << epoch << "]:Times["
+                << seconds << "(s)] train=" << correct[0] / counts[0]
+                << " val=" << (counts[1] ? correct[1] / counts[1] : 0)
+                << " test=" << (counts[2] ? correct[2] / counts[2] : 0)
+                << std::endl;
+    }
   }
 
   void train_groups() {
@@ -825,6 +1305,11 @@ class GCN_TP_TD_pipeline_mf_impl {
           TORCH_CHECK(cursor[row] == data.csr[row + 1],
                       "Fusion CSR does not match forward CSC at source ", row);
       }
+    if (gat_mode_) {
+      auto attention_topology = prepare_attention_topology(blocks, boundary_rows);
+      train_gat_groups(blocks, boundary_indices, attention_topology);
+      return;
+    }
     auto feature = torch::from_blob(gnndatum->local_feature,
         {static_cast<int64_t>(graph->vertices), input_dim_}, torch::kFloat32);
     auto labels = torch::from_blob(gnndatum->local_label,
@@ -1110,11 +1595,12 @@ class GCN_TP_TD_pipeline_mf_impl {
   }
 
 public:
-  GCN_TP_TD_pipeline_mf_impl(Graph<Empty> *input_graph, int epochs)
+  GCN_TP_TD_pipeline_mf_impl(Graph<Empty> *input_graph, int epochs,
+                             bool gat_mode = false)
       : graph(input_graph), iterations(epochs),
         num_devices(input_graph->config->gpu_num),
         num_pipelines(input_graph->config->pipeline_num),
-        K(input_graph->config->K) {
+        K(input_graph->config->K), gat_mode_(gat_mode) {
     if (num_devices == -1) CHECK_CUDA_RESULT(cudaGetDeviceCount(&num_devices));
     graph->init_gnnctx(graph->config->layer_string);
     graph->init_rtminfo();
@@ -1151,6 +1637,21 @@ public:
       parameter->to(torch::Device(torch::kCUDA, 0));
       parameter->Adam_to_GPU();
       P.push_back(parameter);
+    }
+    if (gat_mode_) {
+      auto make_attention = [&]() {
+        auto *parameter = new Parameter(layers.back(), K,
+            graph->config->learn_rate, 0.9, 0.999, 1e-9,
+            graph->config->weight_decay);
+        parameter->init_parameter();
+        parameter->set_decay(graph->config->decay_rate,
+                             graph->config->decay_epoch);
+        parameter->to(torch::Device(torch::kCUDA, 0));
+        parameter->Adam_to_GPU();
+        return parameter;
+      };
+      attention_source_ = make_attention();
+      attention_destination_ = make_attention();
     }
   }
 

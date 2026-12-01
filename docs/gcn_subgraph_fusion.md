@@ -18,17 +18,34 @@ selected group combines nonadjacent partitions, preprocessing permutes the
 CPU graph, features, labels, and masks so the existing contiguous GPU layout
 can process it. Cases outside this search budget use contiguous-group dynamic
 programming, which is not a global optimum over every grouping in Eq. (4).
-This entry does not implement GAT with subgraph fusion. The existing
-`GAT_Double_Decouple_pipeline` path uses a different execution path and does
-not supply a GAT+SF reproduction. `GraphChunkEdgeSoftmax` in
-`core/GraphChunkCUDA.hpp` supplies a differentiable per-destination CSC
-edge softmax. `GraphChunkAttentionPropagation` applies dynamic edge weights
-and uses source-grouped CSR and a CSR-to-CSC edge mapping for its vertex
-gradient. Its edge-weight gradient feeds the softmax backward pass. These
-operators are not yet wired into the fused trainer. The fusion graph builder's
-`prepare_attention_topology` constructs the required edge destinations,
-CSR-to-CSC mapping, compact cross-group source rows, and one CSC segment per
-destination group for normalizing attention across all active source groups.
+The `GATTPTDpipelineMF` entry uses the same fusion planner, T/P GPU layout,
+shuffled group order, and boundary caches with single-head additive attention.
+T computes all vertex transformations and then the source and destination
+attention projections for each P layer. P combines those projected scores
+over every available incoming edge of a destination group, applies one
+per-destination CSC softmax, and propagates with the resulting edge weights.
+Edges from groups not yet processed in the epoch have zero attention. The
+backward pass recomputes each group's P inputs, uses source-grouped CSR for
+feature gradients, and sends score gradients back through the T projections.
+`GraphChunkEdgeSoftmax` and `GraphChunkAttentionPropagation` implement the
+two differentiable graph operations; `prepare_attention_topology` maps CSC
+edges into CSR order and compact cross-group source rows. Dynamic attention
+SpMM and edge-weight gradients use bounded-memory CUDA kernels rather than
+materializing an edge-by-feature matrix. `choose_task_devices` includes the
+attention work in its T/P timing sample.
+
+The GAT entry is a task-decoupled GAT variant: attention for each P layer is
+computed from the final T representation, rather than from an interleaved
+GAT layer's intermediate representation. The existing
+`GAT_Double_Decouple_pipeline` path uses a different execution path and is
+not this fused trainer. The fused GAT code compiles, but GPU training and
+paper accuracy/timing results have not been verified in this workspace.
+
+For a short GAT configuration, use
+`configs/gat_tp_td_pipeline_mf_cora_smoke.cfg` with one MPI rank. It uses
+the existing two-partition Cora reorder and is not a four-partition paper
+reproduction. The paper-width Cora, Reddit, and ogbn-products GAT configs
+use the same data sources and widths as their GCN counterparts.
 
 `GCNTPTDpipelineMF` is the training entry in
 `toolkits/GCN_TP_TD_pipeline_mf.hpp`. For example:
