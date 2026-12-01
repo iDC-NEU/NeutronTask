@@ -177,23 +177,28 @@ __global__ void edge_softmax_forward_block( T_v* msg_output,  T_v* msg_input,
         __shared__ typename BlockReduce::TempStorage temp_storage;
 //        __shared__ BlockScan::TempStorage temp_storage;
         __shared__ T_v bcast_value;
+        __shared__ T_v row_max;
         for(VertexId_CUDA blkColStart=blockIdx.x*VtxPerBlock;blkColStart<batch_size_;blkColStart+=VtxPerBlock*gridDim.x){
             
             VertexId_CUDA curVtx_trans=blkColStart;
             VertexId_CUDA rowIdxStart=column_offset[curVtx_trans];
             VertexId_CUDA rowIdxEnd=column_offset[curVtx_trans+1];               
             __syncthreads();
+            T_v thread_max=-INFINITY;
+            for(VertexId_CUDA eid=rowIdxStart+threadIdx.x;eid<rowIdxEnd;eid+=CUDA_NUM_THREADS_SOFTMAX){
+                thread_max=fmaxf(thread_max,msg_input[eid]);
+            }
+            T_v block_max=BlockReduce(temp_storage).Reduce(thread_max,cub::Max());
+            __syncthreads();
+            if(threadIdx.x==0){
+                row_max=block_max;
+            }
+            __syncthreads();
             T_v thread_data=0.0;
-            int used=0;
             T_v aggregate = 0.0;
             for(VertexId_CUDA eid=rowIdxStart+threadIdx.x;eid<rowIdxEnd;eid+=CUDA_NUM_THREADS_SOFTMAX){
-
-                int valid_items=rowIdxEnd-rowIdxStart-CUDA_NUM_THREADS_SOFTMAX*used;
-                thread_data=exp(msg_input[eid]);
-                //thread_data=msg_input[eid];
+                thread_data=exp(msg_input[eid]-row_max);
                 aggregate += thread_data;
-                // aggregate+=BlockReduce(temp_storage).Sum(thread_data,valid_items);
-                used+=1;
             }
             T_v block_sum = BlockReduce(temp_storage).Sum(aggregate);
 
@@ -206,7 +211,7 @@ __global__ void edge_softmax_forward_block( T_v* msg_output,  T_v* msg_input,
             aggregate=bcast_value;
  
             for(VertexId_CUDA eid=rowIdxStart+threadIdx.x;eid<rowIdxEnd;eid+=CUDA_NUM_THREADS_SOFTMAX){   
-                msg_output[eid]=exp(msg_input[eid])/aggregate;//;///aggregate;
+                msg_output[eid]=exp(msg_input[eid]-row_max)/aggregate;
                 msg_cached[eid]=msg_output[eid];
             }
     }      
