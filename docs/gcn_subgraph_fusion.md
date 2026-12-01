@@ -18,10 +18,28 @@ paper's 256-wide hidden layers, 2/4/8 GCN layers, four original partitions,
 and the local reordered datasets. They run five epochs for a local timing
 check; adjust epochs and dataset preprocessing for a full reproduction. The
 older `gcn_tp_td_pipeline_mf_products_4gpu.cfg` uses a 64-wide hidden layer.
-The available Cora metadata contains only two original partitions, whereas
-Section VII-A uses four, so its supplied configs are smoke tests rather than
-paper-matched partitioning. This GCN path does not apply dropout; the new
-configs set `DROP_RATE:0.0` to reflect that behavior.
+The existing reordered Cora dataset on `/home/hdd` has two original
+partitions, so the older Cora configs are smoke tests. The checked-in
+`nts_data/reorder/cora-4part` directory has four-partition topology but no
+aligned feature, label, or mask files. Replaying the repository's METIS
+partitioner with its supported weight dimensions does not reproduce that
+topology; do not combine it with the raw Cora feature files. Generate a new,
+aligned four-partition dataset before using the Cora `*_h128_{2l,4l,8l}_4gpu`
+configs:
+
+```sh
+python3 toolkits/prepare_cora_mf.py \
+  --generate-dir nts_data/reorder/cora-mf-4part
+```
+
+This needs NumPy and the METIS library used by the build. The generator uses
+the four-constraint partitioning weights in `core/metis.hpp`, adds one self
+loop per vertex, and verifies every remapped edge before writing the features,
+labels, and masks. Generated data is local and can be recreated from the
+tracked raw Cora files. The Cora configs use four original partitions, hidden
+width 128, and 2/4/8 GCN layers as in Section VII-A. All new configs run five
+epochs for a local timing check rather than a full paper reproduction. This
+GCN path does not apply dropout; the configs set `DROP_RATE:0.0` accordingly.
 
 The input graph and feature, label, and mask files must use the same reordered
 vertex IDs. `<edge-directory>/split_edge/partition.info` supplies the original
