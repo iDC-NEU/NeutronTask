@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <future>
 #include <limits>
@@ -96,44 +97,61 @@ class GCN_TP_TD_pipeline_mf_impl {
     return topology + p_state < memory_budget_ && t_state < memory_budget_;
   }
 
-  double gain(const Group &left, const Group &right,
-              const Group &merged) const {
-    // Eq. (4): saved boundary embedding bytes minus replicated topology and
-    // the extra gather/scatter for the distributed output-class loss.
-    const double saved = 4.0 * K * output_dim_ *
-        (left.boundary + right.boundary - merged.boundary);
-    const double topology = 8.0 * (p_devices_ - 1) * merged.edges;
-    const double gpu_comm = 8.0 * merged.vertices * output_dim_;
-    return saved - topology - gpu_comm;
-  }
-
   void choose_groups() {
     groups_.clear();
+    std::vector<Group> original;
+    original.reserve(num_pipelines);
     for (int i = 0; i < num_pipelines; ++i) {
-      groups_.push_back(measure(i, i + 1));
-      TORCH_CHECK(fits(groups_.back()), "Partition ", i,
+      original.push_back(measure(i, i + 1));
+      TORCH_CHECK(fits(original.back()), "Partition ", i,
                   " exceeds the MF memory/index budget");
     }
-    while (groups_.size() > 1) {
-      double best = 0;
-      size_t best_index = groups_.size();
-      Group best_group{};
-      for (size_t i = 0; i + 1 < groups_.size(); ++i) {
-        auto candidate = measure(groups_[i].first, groups_[i + 1].last);
+
+    const auto &layers = graph->gnnctx->layer_size;
+    const double mean_dimension = std::accumulate(layers.begin(), layers.end() - 1,
+                                                  0.0) / K;
+    const double embedding_bytes = 4.0 * K * mean_dimension;
+    std::vector<int64_t> boundary_prefix(num_pipelines + 1, 0);
+    for (int i = 0; i < num_pipelines; ++i)
+      boundary_prefix[i + 1] = boundary_prefix[i] + original[i].boundary;
+
+    // For fixed T/P GPU counts, the inter-GPU tensor volume is proportional
+    // to the total vertex count and is identical for every grouping. Eq. (4)
+    // therefore reduces to the boundary savings minus replicated topology.
+    auto score = [&](const Group &group) {
+      const auto saved_boundary = boundary_prefix[group.last] -
+                                  boundary_prefix[group.first] - group.boundary;
+      return embedding_bytes * saved_boundary -
+             8.0 * (p_devices_ - 1) * group.edges;
+    };
+    std::vector<double> best(num_pipelines + 1,
+                             -std::numeric_limits<double>::infinity());
+    std::vector<int> previous(num_pipelines + 1, -1);
+    std::vector<Group> selected(num_pipelines + 1);
+    best[0] = 0;
+    for (int end = 1; end <= num_pipelines; ++end) {
+      for (int begin = 0; begin < end; ++begin) {
+        if (!std::isfinite(best[begin])) continue;
+        auto candidate = measure(begin, end);
         if (!fits(candidate)) continue;
-        auto benefit = gain(groups_[i], groups_[i + 1], candidate);
-        if (benefit > best) {
-          best = benefit;
-          best_index = i;
-          best_group = candidate;
+        auto value = best[begin] + score(candidate);
+        if (value > best[end]) {
+          best[end] = value;
+          previous[end] = begin;
+          selected[end] = candidate;
         }
       }
-      if (best_index == groups_.size()) break;
-      groups_[best_index] = best_group;
-      groups_.erase(groups_.begin() + best_index + 1);
-      std::cout << "MFFusion merge=" << best_group.first << ':' << best_group.last
-                << " net_saved_bytes=" << static_cast<int64_t>(best) << std::endl;
     }
+    TORCH_CHECK(previous[num_pipelines] >= 0, "No feasible MF grouping");
+    for (int end = num_pipelines; end > 0; end = previous[end])
+      groups_.push_back(selected[end]);
+    std::reverse(groups_.begin(), groups_.end());
+
+    double baseline_score = 0;
+    for (const auto &group : original) baseline_score += score(group);
+    std::cout << "MFFusion net_saved_bytes="
+              << static_cast<int64_t>(best[num_pipelines] - baseline_score)
+              << " mean_dimension=" << mean_dimension << std::endl;
     for (const auto &group : groups_)
       std::cout << "MFFusion group=" << group.first << ':' << group.last
                 << " vertices=" << group.vertices << " internal_edges=" << group.edges

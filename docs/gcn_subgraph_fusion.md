@@ -20,12 +20,16 @@ disjoint output-feature slice. The logits are gathered on GPU 0 for the loss.
 Autograd sends feature gradients back through the P GPUs. Each epoch shuffles
 the fixed fused-group order.
 
-Preprocessing greedily merges adjacent partitions while the estimated benefit
-is positive. The estimate is saved boundary-embedding bytes minus replicated
-topology bytes and output-logit/gradient communication bytes. Its memory check
-uses 80% of the least free GPU memory and includes CSC/CSR topology plus
-estimated T/P activations; it is a conservative estimate, not an allocator
-guarantee. The `MFFusion` log lists the selected groups and estimated savings.
+Preprocessing uses dynamic programming to select the highest-scoring grouping
+of contiguous input partitions that fits the estimated memory budget. It uses
+Eq. (4)'s boundary-embedding savings with `L` equal to the GNN layer count and
+`|d|` equal to the mean layer input dimension, then subtracts replicated
+topology bytes. With fixed T/P GPU counts, the inter-GPU tensor volume is the
+same for every grouping and does not affect the choice. The memory check uses
+80% of the least free GPU memory and includes CSC/CSR topology plus estimated
+T/P activations; it is a conservative estimate, not an allocator guarantee.
+The `MFFusion` log lists the selected groups and estimated savings relative to
+the original partitioning.
 Topology is built once before the timed training epochs.
 
 Like the current `GCNTPTDpipeline` baseline, each fused group uses only edges
