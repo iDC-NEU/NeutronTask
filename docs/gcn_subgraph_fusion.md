@@ -97,8 +97,10 @@ the original partitioning.
 Topology is built once directly into pinned CPU tensors before the timed
 training epochs. Preprocessing counts group-pair edges in one graph pass and
 fills their CSC arrays in a second pass; it then derives source-grouped CSR
-from those arrays. Each P GPU uploads the CSC and CSR tensors asynchronously
-from that storage, without an intermediate host-side topology copy. Feature
+from those arrays. Each P GPU uploads the active CSC blocks once per group's
+forward pass and the active CSR blocks once per group's backward pass, reusing
+them across layers. The asynchronous copies read pinned storage directly,
+without an intermediate host-side topology copy. Feature
 uploads register only the current T GPU's vertex-row range and copy it
 directly to that GPU; if CUDA cannot register that range, the transfer uses a
 regular host-to-device copy without allocating another host tensor.

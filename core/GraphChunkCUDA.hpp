@@ -43,6 +43,16 @@ struct GraphChunkSparseBlock {
                 column_indices.to(device, true), backward_weights.to(device, true)};
     }
 
+    GraphChunkSparseBlock forward_to(const torch::Device &device) const {
+        return {column_offset.to(device, true), row_indices.to(device, true),
+                forward_weights.to(device, true), {}, {}, {}};
+    }
+
+    GraphChunkSparseBlock backward_to(const torch::Device &device) const {
+        return {{}, {}, {}, row_offset.to(device, true),
+                column_indices.to(device, true), backward_weights.to(device, true)};
+    }
+
     torch::Tensor propagate(const torch::Tensor &input) const {
         return GraphChunkPropagation::apply(input, column_offset.to(input.device()),
             row_indices.to(input.device()), forward_weights.to(input.device()),

@@ -652,6 +652,8 @@ class GCN_TP_TD_pipeline_mf_impl {
             pending_t = std::async(std::launch::async, transform_group,
                                     order[step + 1]);
 
+          std::vector<std::vector<GraphChunkSparseBlock>> forward_topology(
+              p_devices_, std::vector<GraphChunkSparseBlock>(blocks[group_index].size()));
           for (int layer = 1; layer <= K; ++layer) {
             std::vector<std::future<torch::Tensor>> workers;
             for (int p = 0; p < p_devices_; ++p) {
@@ -668,6 +670,11 @@ class GCN_TP_TD_pipeline_mf_impl {
                             .device(torch::Device(torch::kCUDA, device)));
                     auto own_input = cache[group_index][layer - 1][p]
                         .to(torch::Device(torch::kCUDA, device));
+                    if (layer == 1)
+                      for (size_t block = 0; block < blocks[group_index].size(); ++block)
+                        if (rank[blocks[group_index][block].source] <= rank[group_index])
+                          forward_topology[p][block] = blocks[group_index][block]
+                              .topology.forward_to(torch::Device(torch::kCUDA, device));
                     auto retain_boundary = [&](int cache_layer,
                                                const torch::Tensor &values) {
                       const auto rows = boundary_rows[group_index].size();
@@ -684,9 +691,10 @@ class GCN_TP_TD_pipeline_mf_impl {
                       gpu_boundary_bytes[p] += bytes;
                     };
                     if (layer == 1) retain_boundary(0, own_input);
-                    for (const auto &pair : blocks[group_index]) {
+                    for (size_t block = 0; block < blocks[group_index].size(); ++block) {
+                      const auto &pair = blocks[group_index][block];
                       if (rank[pair.source] > rank[group_index]) continue;
-                      auto local = pair.topology.to(torch::Device(torch::kCUDA, device));
+                      const auto &local = forward_topology[p][block];
                       torch::Tensor input;
                       if (pair.source == group_index) {
                         input = own_input;
@@ -752,6 +760,8 @@ class GCN_TP_TD_pipeline_mf_impl {
       for (auto step = order.rbegin(); step != order.rend(); ++step) {
         const auto group_index = *step;
         const auto &group = groups_[group_index];
+        std::vector<std::vector<GraphChunkSparseBlock>> backward_topology(
+            p_devices_, std::vector<GraphChunkSparseBlock>(blocks[group_index].size()));
         for (int layer = K; layer > 0; --layer) {
           if (!gradients[group_index][layer][0].defined()) continue;
           for (int p = 0; p < p_devices_; ++p) {
@@ -761,9 +771,12 @@ class GCN_TP_TD_pipeline_mf_impl {
             c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
             auto upstream = gradients[group_index][layer][p]
                 .to(torch::Device(torch::kCUDA, device));
-            for (const auto &pair : blocks[group_index]) {
+            for (size_t block = 0; block < blocks[group_index].size(); ++block) {
+              const auto &pair = blocks[group_index][block];
               if (rank[pair.source] > rank[group_index]) continue;
-              auto local = pair.topology.to(torch::Device(torch::kCUDA, device));
+              auto &local = backward_topology[p][block];
+              if (!local.row_offset.defined())
+                local = pair.topology.backward_to(torch::Device(torch::kCUDA, device));
               auto contribution = GraphChunk::spmm_csr(
                   upstream, local.row_offset, local.column_indices,
                   local.backward_weights).cpu();
