@@ -600,12 +600,7 @@ class GCN_TP_TD_pipeline_mf_impl {
       torch::NoGradGuard no_grad;
       const auto &group = groups_[group_index];
       const auto first = offsets_[group.first];
-      DeviceSlices output;
-      for (int p = 0; p < p_devices_; ++p) {
-        const int64_t width = output_dim_ * (p + 1) / p_devices_ -
-                              output_dim_ * p / p_devices_;
-        output.push_back(torch::empty({group.vertices, width}, torch::kFloat32));
-      }
+      std::vector<DeviceSlices> output(t_devices_);
       std::vector<std::future<DeviceSlices>> workers;
       for (int t = 0; t < t_devices_; ++t) {
         const int64_t row_begin = group.vertices * t / t_devices_;
@@ -626,7 +621,7 @@ class GCN_TP_TD_pipeline_mf_impl {
                 const int64_t width = output_dim_ * (p + 1) / p_devices_ - begin;
                 auto weight = P.back()->W.narrow(1, begin, width)
                     .to(torch::Device(torch::kCUDA, t));
-                slices.push_back(torch::relu(transformed.mm(weight)).cpu());
+                slices.push_back(torch::relu(transformed.mm(weight)));
               }
               return slices;
             }));
@@ -636,9 +631,7 @@ class GCN_TP_TD_pipeline_mf_impl {
         const int64_t row_begin = group.vertices * t / t_devices_;
         const int64_t row_end = group.vertices * (t + 1) / t_devices_;
         if (row_begin == row_end) continue;
-        auto slices = workers[worker++].get();
-        for (int p = 0; p < p_devices_; ++p)
-          output[p].narrow(0, row_begin, row_end - row_begin).copy_(slices[p]);
+        output[t] = workers[worker++].get();
       }
       return output;
     };
@@ -669,7 +662,7 @@ class GCN_TP_TD_pipeline_mf_impl {
         torch::Tensor logits;
         {
           torch::NoGradGuard no_grad;
-          cache[group_index][0] = pending_t.get();
+          auto transformed_slices = pending_t.get();
           if (step + 1 < order.size())
             pending_t = std::async(std::launch::async, transform_group,
                                     order[step + 1]);
@@ -690,8 +683,22 @@ class GCN_TP_TD_pipeline_mf_impl {
                         {group.vertices, width},
                         torch::TensorOptions().dtype(torch::kFloat32)
                             .device(torch::Device(torch::kCUDA, device)));
-                    auto own_input = cache[group_index][layer - 1][p]
-                        .to(torch::Device(torch::kCUDA, device));
+                    torch::Tensor own_input;
+                    if (layer == 1) {
+                      own_input = torch::empty({group.vertices, width},
+                          torch::TensorOptions().dtype(torch::kFloat32)
+                              .device(torch::Device(torch::kCUDA, device)));
+                      for (int t = 0; t < t_devices_; ++t) {
+                        const int64_t row_begin = group.vertices * t / t_devices_;
+                        const int64_t row_end = group.vertices * (t + 1) / t_devices_;
+                        if (row_begin == row_end) continue;
+                        own_input.narrow(0, row_begin, row_end - row_begin)
+                            .copy_(transformed_slices[t][p]);
+                      }
+                    } else {
+                      own_input = cache[group_index][layer - 1][p]
+                          .to(torch::Device(torch::kCUDA, device));
+                    }
                     if (layer == 1)
                       for (size_t block = 0; block < blocks[group_index].size(); ++block)
                         if (rank[blocks[group_index][block].source] <= rank[group_index])
@@ -712,7 +719,13 @@ class GCN_TP_TD_pipeline_mf_impl {
                           values.index_select(0, indices);
                       gpu_boundary_bytes[p] += bytes;
                     };
-                    if (layer == 1) retain_boundary(0, own_input);
+                    if (layer == 1) {
+                      retain_boundary(0, own_input);
+                      auto indices = boundary_indices[group_index]
+                          .to(torch::Device(torch::kCUDA, device));
+                      cache[group_index][0][p] =
+                          own_input.index_select(0, indices).cpu();
+                    }
                     for (size_t block = 0; block < blocks[group_index].size(); ++block) {
                       const auto &pair = blocks[group_index][block];
                       if (rank[pair.source] > rank[group_index]) continue;
@@ -736,14 +749,16 @@ class GCN_TP_TD_pipeline_mf_impl {
             }
             std::vector<torch::Tensor> pieces;
             for (auto &worker : workers) pieces.push_back(worker.get());
+            if (layer == 1) transformed_slices.clear();
             logits = torch::cat(pieces, 1);
             if (layer < K)
               for (int device = 0; device < p_devices_; ++device)
                 cache[group_index][layer][device] = pieces[device].cpu();
-            for (int p = 0; p < p_devices_; ++p)
-              cache[group_index][layer - 1][p] =
-                  cache[group_index][layer - 1][p]
-                      .index_select(0, boundary_indices[group_index]);
+            if (layer > 1)
+              for (int p = 0; p < p_devices_; ++p)
+                cache[group_index][layer - 1][p] =
+                    cache[group_index][layer - 1][p]
+                        .index_select(0, boundary_indices[group_index]);
           }
         }
         for (const auto &pair : blocks[group_index])

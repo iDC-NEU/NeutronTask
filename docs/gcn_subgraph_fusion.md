@@ -67,7 +67,7 @@ Each epoch shuffles the fixed fused-group order. For each group, propagation
 uses its own edges and incoming edges from groups already computed in that
 epoch; edges from groups not yet computed are skipped. The T GPUs transform
 the next group while the P GPUs propagate the current group. The next group's T
-result is held in CPU feature slices until its P step begins, so T and P work
+result stays on the T GPUs until its P step begins, so T and P work
 on separate GPU sets with one group of lookahead. `K` must match the number
 of T layer transitions in `LAYERS`. Intermediate P outputs are cached on the
 CPU as contiguous feature slices aligned with each P GPU.
@@ -111,8 +111,9 @@ uploads register only the current T GPU's vertex-row range and copy it
 directly to that GPU; if CUDA cannot register that range, the transfer uses a
 regular host-to-device copy without allocating another host tensor.
 Each T GPU's last layer computes the P GPUs' output-feature slices directly,
-avoiding a full output matrix and a separate column-packing step. The row
-slices are assembled into contiguous CPU matrices for the P GPUs; the reverse
+avoiding a full output matrix and a separate column-packing step. The T GPU
+row slices are copied directly into the corresponding P GPU's feature slice;
+only compact boundary rows are copied to the CPU for cross-group reuse. The reverse
 pass recomputes T on the same vertex rows and accumulates weight gradients
 onto GPU 0.
 
