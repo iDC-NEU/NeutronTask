@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <cstdint>
 #include <fstream>
@@ -27,6 +28,7 @@ class GCN_TP_TD_pipeline_mf_impl {
     int64_t edges;
     int64_t boundary;
     int64_t incoming_edges;
+    uint32_t members;
   };
 
   struct PairBlock {
@@ -147,6 +149,73 @@ class GCN_TP_TD_pipeline_mf_impl {
     }
     return {first, last, end - begin, edges,
             static_cast<int64_t>(boundary.size()), incoming_edges};
+  }
+
+  void reorder_partitions(const std::vector<int> &partition_order) {
+    const auto old_offsets = offsets_;
+    const int64_t vertices = graph->vertices;
+    std::vector<int64_t> new_offsets(num_pipelines + 1, 0);
+    std::vector<VertexId> old_to_new(vertices), new_to_old(vertices);
+    for (int new_part = 0; new_part < num_pipelines; ++new_part) {
+      const int old_part = partition_order[new_part];
+      const int64_t count = old_offsets[old_part + 1] - old_offsets[old_part];
+      new_offsets[new_part + 1] = new_offsets[new_part] + count;
+      for (int64_t row = 0; row < count; ++row) {
+        const auto old_id = old_offsets[old_part] + row;
+        const auto new_id = new_offsets[new_part] + row;
+        old_to_new[old_id] = checked_index(new_id);
+        new_to_old[new_id] = checked_index(old_id);
+      }
+    }
+    TORCH_CHECK(new_offsets.back() == vertices,
+                "MF partition permutation does not cover all vertices");
+
+    auto *column_offset = new VertexId[vertices + 1];
+    column_offset[0] = 0;
+    for (int64_t new_id = 0; new_id < vertices; ++new_id) {
+      const auto old_id = new_to_old[new_id];
+      column_offset[new_id + 1] = column_offset[new_id] +
+          full_rep_graph->column_offset[old_id + 1] -
+          full_rep_graph->column_offset[old_id];
+    }
+    auto *row_indices = new VertexId[full_rep_graph->global_edges];
+    for (int64_t new_id = 0; new_id < vertices; ++new_id) {
+      const auto old_id = new_to_old[new_id];
+      for (int64_t edge = full_rep_graph->column_offset[old_id];
+           edge < full_rep_graph->column_offset[old_id + 1]; ++edge)
+        row_indices[column_offset[new_id] + edge -
+                    full_rep_graph->column_offset[old_id]] =
+            old_to_new[full_rep_graph->row_indices[edge]];
+    }
+
+    const int64_t dimensions = graph->gnnctx->layer_size.front();
+    auto *features = new ValueType[vertices * dimensions];
+    auto *labels = new long[vertices];
+    auto *masks = new int[vertices];
+    for (int new_part = 0; new_part < num_pipelines; ++new_part) {
+      const int old_part = partition_order[new_part];
+      const int64_t count = old_offsets[old_part + 1] - old_offsets[old_part];
+      std::memcpy(features + new_offsets[new_part] * dimensions,
+                  gnndatum->local_feature + old_offsets[old_part] * dimensions,
+                  count * dimensions * sizeof(ValueType));
+      std::memcpy(labels + new_offsets[new_part],
+                  gnndatum->local_label + old_offsets[old_part],
+                  count * sizeof(long));
+      std::memcpy(masks + new_offsets[new_part],
+                  gnndatum->local_mask + old_offsets[old_part],
+                  count * sizeof(int));
+    }
+    delete[] full_rep_graph->column_offset;
+    delete[] full_rep_graph->row_indices;
+    full_rep_graph->column_offset = column_offset;
+    full_rep_graph->row_indices = row_indices;
+    delete[] gnndatum->local_feature;
+    delete[] gnndatum->local_label;
+    delete[] gnndatum->local_mask;
+    gnndatum->local_feature = features;
+    gnndatum->local_label = labels;
+    gnndatum->local_mask = masks;
+    offsets_ = std::move(new_offsets);
   }
 
   std::vector<std::vector<Group>> measure_groups() const {
@@ -277,13 +346,118 @@ class GCN_TP_TD_pipeline_mf_impl {
     // to the total vertex count and is identical for every grouping. Eq. (4)
     // therefore reduces to the boundary savings minus replicated topology.
     auto score = [&](const Group &group) {
-      const auto saved_boundary = boundary_prefix[group.last] -
-                                  boundary_prefix[group.first] - group.boundary;
+      int64_t original_boundary = 0;
+      if (group.members) {
+        for (int part = 0; part < num_pipelines; ++part)
+          if (group.members & (uint32_t(1) << part))
+            original_boundary += original[part].boundary;
+      } else {
+        original_boundary = boundary_prefix[group.last] -
+                            boundary_prefix[group.first];
+      }
+      const auto saved_boundary = original_boundary - group.boundary;
       const double expected_active_edges = group.edges +
           0.5 * (group.incoming_edges - group.edges);
       return embedding_bytes * saved_boundary -
              8.0 * (p_devices_ - 1) * expected_active_edges;
     };
+    double baseline_score = 0;
+    for (const auto &group : original) baseline_score += score(group);
+    auto report = [&](double best_score) {
+      std::cout << "MFFusion net_saved_bytes="
+                << static_cast<int64_t>(best_score - baseline_score)
+                << " mean_dimension=" << mean_dimension << std::endl;
+      for (const auto &group : groups_)
+        std::cout << "MFFusion group=" << group.first << ':' << group.last
+                  << " original_members=" << group.members
+                  << " vertices=" << group.vertices
+                  << " internal_edges=" << group.edges
+                  << " boundary_vertices=" << group.boundary
+                  << " incoming_edges=" << group.incoming_edges << std::endl;
+    };
+
+    if (num_pipelines <= 4) {
+      const int subsets = 1 << num_pipelines;
+      std::vector<uint8_t> partition_of_vertex(graph->vertices);
+      for (int part = 0; part < num_pipelines; ++part)
+        std::fill(partition_of_vertex.begin() + offsets_[part],
+                  partition_of_vertex.begin() + offsets_[part + 1], part);
+      std::vector<uint8_t> destination_parts(graph->vertices, 0);
+      std::vector<std::vector<int64_t>> pair_edges(
+          num_pipelines, std::vector<int64_t>(num_pipelines, 0));
+      for (int64_t dst = 0; dst < graph->vertices; ++dst)
+        for (int64_t edge = full_rep_graph->column_offset[dst];
+             edge < full_rep_graph->column_offset[dst + 1]; ++edge) {
+          const auto src = full_rep_graph->row_indices[edge];
+          const int destination = partition_of_vertex[dst];
+          const int source = partition_of_vertex[src];
+          destination_parts[src] |= uint8_t(1) << destination;
+          ++pair_edges[destination][source];
+        }
+      std::vector<Group> candidates_by_subset(subsets);
+      for (int members = 1; members < subsets; ++members) {
+        Group candidate{0, 0, 0, 0, 0, 0, static_cast<uint32_t>(members)};
+        for (int part = 0; part < num_pipelines; ++part)
+          if (members & (1 << part)) {
+            candidate.vertices += offsets_[part + 1] - offsets_[part];
+            candidate.incoming_edges +=
+                full_rep_graph->column_offset[offsets_[part + 1]] -
+                full_rep_graph->column_offset[offsets_[part]];
+            for (int source = 0; source < num_pipelines; ++source)
+              if (members & (1 << source))
+                candidate.edges += pair_edges[part][source];
+          }
+        for (size_t src = 0; src < destination_parts.size(); ++src)
+          if (!(members & (1 << partition_of_vertex[src])) &&
+              (members & destination_parts[src]))
+            ++candidate.boundary;
+        candidates_by_subset[members] = candidate;
+      }
+
+      std::vector<double> best(subsets,
+                               -std::numeric_limits<double>::infinity());
+      std::vector<int> choice(subsets, 0);
+      best[0] = 0;
+      for (int members = 1; members < subsets; ++members) {
+        const int anchor = members & -members;
+        for (int subset = members; subset; subset = (subset - 1) & members) {
+          if (!(subset & anchor) || !fits(candidates_by_subset[subset]) ||
+              !std::isfinite(best[members ^ subset])) continue;
+          const double value = best[members ^ subset] +
+                               score(candidates_by_subset[subset]);
+          if (value > best[members]) {
+            best[members] = value;
+            choice[members] = subset;
+          }
+        }
+      }
+      const int all = subsets - 1;
+      TORCH_CHECK(choice[all], "No feasible MF grouping");
+      for (int members = all; members; members ^= choice[members])
+        groups_.push_back(candidates_by_subset[choice[members]]);
+      std::sort(groups_.begin(), groups_.end(),
+                [](const Group &left, const Group &right) {
+                  return __builtin_ctz(left.members) <
+                         __builtin_ctz(right.members);
+                });
+      std::vector<int> partition_order;
+      for (auto &group : groups_) {
+        group.first = partition_order.size();
+        for (int part = 0; part < num_pipelines; ++part)
+          if (group.members & (uint32_t(1) << part))
+            partition_order.push_back(part);
+        group.last = partition_order.size();
+      }
+      TORCH_CHECK(partition_order.size() == static_cast<size_t>(num_pipelines),
+                  "MF grouping omitted an original partition");
+      if (!std::is_sorted(partition_order.begin(), partition_order.end()))
+        reorder_partitions(partition_order);
+      std::cout << "MFFusion partition_order=";
+      for (int part : partition_order) std::cout << part << ' ';
+      std::cout << std::endl;
+      report(best[all]);
+      return;
+    }
     std::vector<double> best(num_pipelines + 1,
                              -std::numeric_limits<double>::infinity());
     std::vector<int> previous(num_pipelines + 1, -1);
@@ -307,16 +481,7 @@ class GCN_TP_TD_pipeline_mf_impl {
       groups_.push_back(selected[end]);
     std::reverse(groups_.begin(), groups_.end());
 
-    double baseline_score = 0;
-    for (const auto &group : original) baseline_score += score(group);
-    std::cout << "MFFusion net_saved_bytes="
-              << static_cast<int64_t>(best[num_pipelines] - baseline_score)
-              << " mean_dimension=" << mean_dimension << std::endl;
-    for (const auto &group : groups_)
-      std::cout << "MFFusion group=" << group.first << ':' << group.last
-                << " vertices=" << group.vertices << " internal_edges=" << group.edges
-                << " boundary_vertices=" << group.boundary
-                << " incoming_edges=" << group.incoming_edges << std::endl;
+    report(best[num_pipelines]);
   }
 
   GraphChunkSparseBlock allocate_block(const Group &source,
