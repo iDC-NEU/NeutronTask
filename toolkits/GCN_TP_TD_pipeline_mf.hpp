@@ -35,6 +35,16 @@ class GCN_TP_TD_pipeline_mf_impl {
     size_t source;
     int64_t edges;
     GraphChunkSparseBlock topology;
+    struct AttentionIndex {
+      torch::Tensor edge_destinations;
+      torch::Tensor csr_edge_ids;
+      torch::Tensor global_edge_ids;
+      torch::Tensor compact_row_offset;
+    } attention;
+  };
+
+  struct AttentionTopology {
+    std::vector<torch::Tensor> global_column_offsets;
   };
 
   Graph<Empty> *graph;
@@ -503,6 +513,67 @@ class GCN_TP_TD_pipeline_mf_impl {
         torch::zeros({source.vertices + 1}, ints),
         torch::empty({edges}, ints),
         torch::empty({edges}, floats)};
+  }
+
+  AttentionTopology prepare_attention_topology(
+      std::vector<std::vector<PairBlock>> &blocks,
+      const std::vector<std::vector<int32_t>> &boundary_rows) const {
+    auto ints = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
+    AttentionTopology result;
+    result.global_column_offsets.reserve(groups_.size());
+    for (size_t destination = 0; destination < groups_.size(); ++destination) {
+      auto global_offsets = torch::zeros(
+          {groups_[destination].vertices + 1}, ints);
+      auto *global = global_offsets.data_ptr<int32_t>();
+      for (auto &pair : blocks[destination]) {
+        auto &index = pair.attention;
+        index.edge_destinations = torch::empty({pair.edges}, ints);
+        index.csr_edge_ids = torch::empty({pair.edges}, ints);
+        index.global_edge_ids = torch::empty({pair.edges}, ints);
+        const auto &block = pair.topology;
+        const auto *csc = block.column_offset.data_ptr<int32_t>();
+        const auto *csr = block.row_offset.data_ptr<int32_t>();
+        const auto *source_rows = block.row_indices.data_ptr<int32_t>();
+        auto *destinations = index.edge_destinations.data_ptr<int32_t>();
+        auto *csr_edge_ids = index.csr_edge_ids.data_ptr<int32_t>();
+        std::vector<int32_t> cursor(csr, csr + groups_[pair.source].vertices);
+        for (int32_t dst = 0; dst < groups_[destination].vertices; ++dst)
+          for (int32_t edge = csc[dst]; edge < csc[dst + 1]; ++edge) {
+            destinations[edge] = dst;
+            const auto source_row = pair.source == destination ?
+                source_rows[edge] : boundary_rows[pair.source][source_rows[edge]];
+            const auto slot = cursor[source_row]++;
+            csr_edge_ids[slot] = edge;
+          }
+        for (int64_t row = 0; row < groups_[pair.source].vertices; ++row)
+          TORCH_CHECK(cursor[row] == csr[row + 1],
+                      "Attention CSR edge mapping disagrees with CSC");
+        if (pair.source == destination) {
+          index.compact_row_offset = block.row_offset;
+        } else {
+          index.compact_row_offset = torch::empty(
+              {static_cast<int64_t>(boundary_rows[pair.source].size()) + 1}, ints);
+          auto *compact = index.compact_row_offset.data_ptr<int32_t>();
+          compact[0] = 0;
+          for (size_t row = 0; row < boundary_rows[pair.source].size(); ++row)
+            compact[row + 1] = csr[boundary_rows[pair.source][row] + 1];
+          TORCH_CHECK(compact[boundary_rows[pair.source].size()] == pair.edges,
+                      "Attention compact CSR omits cross-group edges");
+        }
+      }
+      int64_t global_edge = 0;
+      for (int32_t dst = 0; dst < groups_[destination].vertices; ++dst) {
+        for (auto &pair : blocks[destination]) {
+          const auto *csc = pair.topology.column_offset.data_ptr<int32_t>();
+          auto *global_ids = pair.attention.global_edge_ids.data_ptr<int32_t>();
+          for (int32_t edge = csc[dst]; edge < csc[dst + 1]; ++edge)
+            global_ids[edge] = checked_index(global_edge++);
+        }
+        global[dst + 1] = checked_index(global_edge);
+      }
+      result.global_column_offsets.push_back(global_offsets);
+    }
+    return result;
   }
 
   void choose_task_devices() {

@@ -25,7 +25,10 @@ not supply a GAT+SF reproduction. `GraphChunkEdgeSoftmax` in
 edge softmax. `GraphChunkAttentionPropagation` applies dynamic edge weights
 and uses source-grouped CSR and a CSR-to-CSC edge mapping for its vertex
 gradient. Its edge-weight gradient feeds the softmax backward pass. These
-operators are not yet wired into the fused trainer.
+operators are not yet wired into the fused trainer. The fusion graph builder's
+`prepare_attention_topology` constructs the required edge destinations,
+CSR-to-CSC mapping, compact cross-group source rows, and one CSC segment per
+destination group for normalizing attention across all active source groups.
 
 `GCNTPTDpipelineMF` is the training entry in
 `toolkits/GCN_TP_TD_pipeline_mf.hpp`. For example:
