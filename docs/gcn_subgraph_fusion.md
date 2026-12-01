@@ -30,13 +30,15 @@ same for every grouping and does not affect the choice. The memory check uses
 T/P activations; it is a conservative estimate, not an allocator guarantee.
 The `MFFusion` log lists the selected groups and estimated savings relative to
 the original partitioning.
-Topology is built once before the timed training epochs.
+Topology is built once directly into pinned CPU tensors before the timed
+training epochs. Each P GPU uploads the CSC and CSR tensors asynchronously
+from that storage, without an intermediate host-side topology copy.
 
 Like the current `GCNTPTDpipeline` baseline, each fused group uses only edges
 whose endpoints are both in that group. An edge between two original partitions
 becomes available when those partitions are fused; edges between fused groups
 remain excluded. This entry does not implement the paper's cross-group cached
-neighbor reuse, zero-copy transfers, or OGA. Its `MF.Epoch` time covers
+neighbor reuse or zero-copy transfer of vertex features. Its `MF.Epoch` time covers
 feature/topology uploads, forward, backward, optimizer, and synchronization,
 but excludes graph construction and fusion selection. Compare model outputs
 and timing only against a baseline with the same propagation graph and timer.

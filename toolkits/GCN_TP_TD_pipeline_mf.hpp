@@ -161,33 +161,43 @@ class GCN_TP_TD_pipeline_mf_impl {
   GraphChunkSparseBlock build_block(const Group &group) const {
     const int64_t begin = offsets_[group.first];
     const int64_t end = offsets_[group.last];
-    std::vector<int32_t> csc(group.vertices + 1, 0);
-    std::vector<int32_t> rows;
-    std::vector<float> weights;
-    std::vector<int32_t> csr(group.vertices + 1, 0);
-    rows.reserve(group.edges);
-    weights.reserve(group.edges);
+    auto ints = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
+    auto floats = torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(true);
+    GraphChunkSparseBlock block{
+        torch::empty({group.vertices + 1}, ints),
+        torch::empty({group.edges}, ints),
+        torch::empty({group.edges}, floats),
+        torch::zeros({group.vertices + 1}, ints),
+        torch::empty({group.edges}, ints),
+        torch::empty({group.edges}, floats)};
+    auto *csc = block.column_offset.data_ptr<int32_t>();
+    auto *rows = block.row_indices.data_ptr<int32_t>();
+    auto *weights = block.forward_weights.data_ptr<float>();
+    auto *csr = block.row_offset.data_ptr<int32_t>();
+    auto *columns = block.column_indices.data_ptr<int32_t>();
+    auto *reverse_weights = block.backward_weights.data_ptr<float>();
+    csc[0] = 0;
+    int64_t edge_count = 0;
     for (int64_t dst = begin; dst < end; ++dst) {
       for (int64_t e = full_rep_graph->column_offset[dst];
            e < full_rep_graph->column_offset[dst + 1]; ++e) {
         auto src = full_rep_graph->row_indices[e];
         if (src < begin || src >= end) continue;
-        rows.push_back(checked_index(src - begin));
+        rows[edge_count] = checked_index(src - begin);
         auto dst_degree = full_rep_graph->column_offset[dst + 1] -
                           full_rep_graph->column_offset[dst];
         auto src_degree = full_rep_graph->column_offset[src + 1] -
                           full_rep_graph->column_offset[src];
-        weights.push_back(1.0f / std::sqrt(double(dst_degree) * src_degree));
+        weights[edge_count] = 1.0f / std::sqrt(double(dst_degree) * src_degree);
         ++csr[src - begin + 1];
+        ++edge_count;
       }
-      csc[dst - begin + 1] = checked_index(rows.size());
+      csc[dst - begin + 1] = checked_index(edge_count);
     }
-    TORCH_CHECK(static_cast<int64_t>(rows.size()) == group.edges,
+    TORCH_CHECK(edge_count == group.edges,
                 "Fusion edge count changed during block construction");
-    for (size_t i = 1; i < csr.size(); ++i) csr[i] += csr[i - 1];
-    std::vector<int32_t> columns(rows.size());
-    std::vector<float> reverse_weights(weights.size());
-    auto cursor = csr;
+    for (int64_t i = 1; i <= group.vertices; ++i) csr[i] += csr[i - 1];
+    std::vector<int32_t> cursor(csr, csr + group.vertices);
     for (int32_t dst = 0; dst < group.vertices; ++dst) {
       for (int32_t e = csc[dst]; e < csc[dst + 1]; ++e) {
         auto slot = cursor[rows[e]]++;
@@ -195,18 +205,7 @@ class GCN_TP_TD_pipeline_mf_impl {
         reverse_weights[slot] = weights[e];
       }
     }
-    auto ints = torch::TensorOptions().dtype(torch::kInt32);
-    auto floats = torch::TensorOptions().dtype(torch::kFloat32);
-    auto int_tensor = [&](std::vector<int32_t> &data) {
-      if (data.empty()) return torch::empty({0}, ints);
-      return torch::from_blob(data.data(), {static_cast<int64_t>(data.size())}, ints).clone();
-    };
-    auto float_tensor = [&](std::vector<float> &data) {
-      if (data.empty()) return torch::empty({0}, floats);
-      return torch::from_blob(data.data(), {static_cast<int64_t>(data.size())}, floats).clone();
-    };
-    return {int_tensor(csc), int_tensor(rows), float_tensor(weights),
-            int_tensor(csr), int_tensor(columns), float_tensor(reverse_weights)};
+    return block;
   }
 
   void train_groups() {
