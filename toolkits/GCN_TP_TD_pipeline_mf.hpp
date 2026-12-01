@@ -376,13 +376,18 @@ class GCN_TP_TD_pipeline_mf_impl {
                   << " incoming_edges=" << group.incoming_edges << std::endl;
     };
 
-    if (num_pipelines <= 4) {
+    // Subset scoring scans each vertex once per candidate. Bound that work
+    // for larger partition counts while retaining exact search for four.
+    const bool search_subsets = num_pipelines <= 4 ||
+        (num_pipelines <= 8 &&
+         graph->vertices <= 50000000 / (int64_t(1) << num_pipelines));
+    if (search_subsets) {
       const int subsets = 1 << num_pipelines;
       std::vector<uint8_t> partition_of_vertex(graph->vertices);
       for (int part = 0; part < num_pipelines; ++part)
         std::fill(partition_of_vertex.begin() + offsets_[part],
                   partition_of_vertex.begin() + offsets_[part + 1], part);
-      std::vector<uint8_t> destination_parts(graph->vertices, 0);
+      std::vector<uint32_t> destination_parts(graph->vertices, 0);
       std::vector<std::vector<int64_t>> pair_edges(
           num_pipelines, std::vector<int64_t>(num_pipelines, 0));
       for (int64_t dst = 0; dst < graph->vertices; ++dst)
@@ -391,7 +396,7 @@ class GCN_TP_TD_pipeline_mf_impl {
           const auto src = full_rep_graph->row_indices[edge];
           const int destination = partition_of_vertex[dst];
           const int source = partition_of_vertex[src];
-          destination_parts[src] |= uint8_t(1) << destination;
+          destination_parts[src] |= uint32_t(1) << destination;
           ++pair_edges[destination][source];
         }
       std::vector<Group> candidates_by_subset(subsets);

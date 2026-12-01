@@ -6,16 +6,17 @@ corresponding implementation points are:
 | Paper mechanism | Code |
 | --- | --- |
 | Section IV-B: reuse already computed neighbor embeddings and skip unavailable neighbors | `train_groups` uses the epoch's group rank and compact boundary caches. |
-| Section V-A: memory-constrained fusion with a fixed grouping and shuffled epoch order | `choose_groups` scores all grouping subsets for up to four original partitions and uses contiguous-group dynamic programming for larger counts; `train_groups` shuffles the selected groups each epoch. |
+| Section V-A: memory-constrained fusion with a fixed grouping and shuffled epoch order | `choose_groups` scores all grouping subsets for up to four original partitions, also for five to eight partitions when the vertex/subset work budget allows, and uses contiguous-group dynamic programming otherwise; `train_groups` shuffles the selected groups each epoch. |
 | Section V-B: zero-copy input streaming and dimension-aligned T/P communication | `upload_features`, `GraphChunkSparseBlock::forward_to`/`backward_to`, and direct T-GPU to P-GPU feature-slice copies. |
 | Section V-C: outgoing-neighbor gradient aggregation | Pair blocks build source-grouped CSR; reverse propagation uses `GraphChunk::spmm_csr`. |
 | Sections VI-A and VI-B: T/P decoupling, T recomputation, and GPU allocation | `train_groups` runs T before P and recomputes T in reverse; `choose_task_devices` measures a graph sample to assign T and P GPUs. |
 
-For up to four original partitions, the fusion search evaluates every feasible
-set partition under the existing Eq. (4) score and memory estimate. When a
+For up to four original partitions, and for five to eight partitions when
+`vertices * 2^partitions <= 50 million`, the fusion search evaluates every
+feasible set partition under the existing Eq. (4) score and memory estimate. When a
 selected group combines nonadjacent partitions, preprocessing permutes the
 CPU graph, features, labels, and masks so the existing contiguous GPU layout
-can process it. Larger partition counts still use contiguous-group dynamic
+can process it. Cases outside this search budget use contiguous-group dynamic
 programming, which is not a global optimum over every grouping in Eq. (4).
 This entry does not implement GAT with subgraph fusion. The existing
 `GAT_Double_Decouple_pipeline` path uses a different execution path and does
@@ -106,8 +107,9 @@ active edges, then recomputes the group's T layers to update their parameters.
 The epoch log reports how many cross-group edges reused cached embeddings.
 
 Preprocessing scores feasible groupings with the estimated memory budget. For
-up to four original partitions it searches all set partitions; for larger
-counts it uses dynamic programming over contiguous groups. It uses
+up to four original partitions, and five to eight when the vertex/subset work
+budget permits, it searches all set partitions; otherwise it uses dynamic
+programming over contiguous groups. It uses
 Eq. (4)'s boundary-embedding savings with `L` equal to the GNN layer count and
 `|d|` equal to the mean layer input dimension, then subtracts replicated
 topology bytes. A cross-group edge is active when its source group runs first;
