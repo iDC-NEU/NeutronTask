@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <fstream>
 #include <future>
@@ -225,7 +226,10 @@ class GCN_TP_TD_pipeline_mf_impl {
 
   GraphChunkSparseBlock build_block(const Group &source,
                                      const Group &destination,
-                                     int64_t edges) const {
+                                     int64_t edges,
+                                     const std::vector<int32_t> &boundary_rows,
+                                     const std::vector<int32_t> &boundary_lookup,
+                                     bool cross_group) const {
     const int64_t src_begin = offsets_[source.first];
     const int64_t src_end = offsets_[source.last];
     const int64_t dst_begin = offsets_[destination.first];
@@ -254,7 +258,10 @@ class GCN_TP_TD_pipeline_mf_impl {
            e < full_rep_graph->column_offset[dst + 1]; ++e) {
         auto src = full_rep_graph->row_indices[e];
         if (src < src_begin || src >= src_end) continue;
-        rows[edge_count] = checked_index(src - src_begin);
+        const auto source_row = checked_index(src - src_begin);
+        rows[edge_count] = cross_group ? boundary_lookup[source_row] : source_row;
+        TORCH_CHECK(rows[edge_count] >= 0,
+                    "Cross-group source is missing from the boundary index");
         auto dst_degree = full_rep_graph->column_offset[dst + 1] -
                           full_rep_graph->column_offset[dst];
         auto src_degree = full_rep_graph->column_offset[src + 1] -
@@ -268,10 +275,13 @@ class GCN_TP_TD_pipeline_mf_impl {
     TORCH_CHECK(edge_count == edges,
                 "Fusion edge count changed during block construction");
     for (int64_t i = 1; i <= source.vertices; ++i) csr[i] += csr[i - 1];
+    // Forward CSC addresses compact boundary rows; backward CSR keeps the full
+    // source domain so OGA writes each source gradient contiguously.
     std::vector<int32_t> cursor(csr, csr + source.vertices);
     for (int32_t dst = 0; dst < destination.vertices; ++dst) {
       for (int32_t e = csc[dst]; e < csc[dst + 1]; ++e) {
-        auto slot = cursor[rows[e]]++;
+        const auto source_row = cross_group ? boundary_rows[rows[e]] : rows[e];
+        auto slot = cursor[source_row]++;
         columns[slot] = dst;
         reverse_weights[slot] = weights[e];
       }
@@ -284,13 +294,45 @@ class GCN_TP_TD_pipeline_mf_impl {
 
   void train_groups() {
     c10::cuda::CUDAGuard gpu0(torch::Device(torch::kCUDA, 0));
+    std::vector<int32_t> vertex_group(graph->vertices);
+    for (size_t group = 0; group < groups_.size(); ++group)
+      for (int64_t vertex = offsets_[groups_[group].first];
+           vertex < offsets_[groups_[group].last]; ++vertex)
+        vertex_group[vertex] = checked_index(group);
+    std::vector<uint8_t> boundary_flags(graph->vertices, 0);
+    for (int64_t dst = 0; dst < graph->vertices; ++dst)
+      for (int64_t edge = full_rep_graph->column_offset[dst];
+           edge < full_rep_graph->column_offset[dst + 1]; ++edge) {
+        const auto src = full_rep_graph->row_indices[edge];
+        if (vertex_group[src] != vertex_group[dst]) boundary_flags[src] = 1;
+      }
+    std::vector<std::vector<int32_t>> boundary_rows(groups_.size());
+    std::vector<std::vector<int32_t>> boundary_lookup(groups_.size());
+    std::vector<torch::Tensor> boundary_indices(groups_.size());
+    for (size_t source = 0; source < groups_.size(); ++source) {
+      const auto first = offsets_[groups_[source].first];
+      boundary_lookup[source].resize(groups_[source].vertices, -1);
+      for (int64_t row = 0; row < groups_[source].vertices; ++row)
+        if (boundary_flags[first + row]) {
+          boundary_lookup[source][row] = checked_index(boundary_rows[source].size());
+          boundary_rows[source].push_back(checked_index(row));
+        }
+      auto indices = torch::empty(
+          {static_cast<int64_t>(boundary_rows[source].size())}, torch::kInt64);
+      auto *data = indices.data_ptr<int64_t>();
+      for (size_t row = 0; row < boundary_rows[source].size(); ++row)
+        data[row] = boundary_rows[source][row];
+      boundary_indices[source] = indices;
+    }
     std::vector<std::vector<PairBlock>> blocks(groups_.size());
     for (size_t destination = 0; destination < groups_.size(); ++destination)
       for (size_t source = 0; source < groups_.size(); ++source) {
         const auto edges = count_edges(groups_[source], groups_[destination]);
         if (edges)
           blocks[destination].push_back(
-              {source, edges, build_block(groups_[source], groups_[destination], edges)});
+              {source, edges, build_block(groups_[source], groups_[destination],
+                  edges, boundary_rows[source], boundary_lookup[source],
+                  source != destination)});
       }
     auto feature = torch::from_blob(gnndatum->local_feature,
         {static_cast<int64_t>(graph->vertices), input_dim_}, torch::kFloat32);
@@ -310,6 +352,11 @@ class GCN_TP_TD_pipeline_mf_impl {
       using DeviceSlices = std::vector<torch::Tensor>;
       std::vector<std::vector<DeviceSlices>> cache(
           groups_.size(), std::vector<DeviceSlices>(K, DeviceSlices(p_devices_)));
+      std::vector<std::vector<DeviceSlices>> gpu_boundary_cache(
+          groups_.size(), std::vector<DeviceSlices>(K, DeviceSlices(p_devices_)));
+      std::vector<size_t> gpu_boundary_bytes(p_devices_, 0);
+      std::vector<int64_t> gpu_cache_hits(p_devices_, 0);
+      const size_t gpu_boundary_budget = memory_budget_ / 8;
       std::vector<std::vector<DeviceSlices>> gradients(
           groups_.size(), std::vector<DeviceSlices>(K + 1, DeviceSlices(p_devices_)));
       for (auto *parameter : P) parameter->zero_grad();
@@ -379,13 +426,42 @@ class GCN_TP_TD_pipeline_mf_impl {
                         {group.vertices, width},
                         torch::TensorOptions().dtype(torch::kFloat32)
                             .device(torch::Device(torch::kCUDA, device)));
+                    auto own_input = cache[group_index][layer - 1][p]
+                        .to(torch::Device(torch::kCUDA, device));
+                    auto retain_boundary = [&](int cache_layer,
+                                               const torch::Tensor &values) {
+                      const auto rows = boundary_rows[group_index].size();
+                      const size_t bytes = rows * width * sizeof(float);
+                      if (!rows || bytes > gpu_boundary_budget -
+                                             gpu_boundary_bytes[p]) return;
+                      size_t free_bytes, total_bytes;
+                      CHECK_CUDA_RESULT(cudaMemGetInfo(&free_bytes, &total_bytes));
+                      if (free_bytes <= bytes + gpu_boundary_budget) return;
+                      auto indices = boundary_indices[group_index]
+                          .to(torch::Device(torch::kCUDA, device));
+                      gpu_boundary_cache[group_index][cache_layer][p] =
+                          values.index_select(0, indices);
+                      gpu_boundary_bytes[p] += bytes;
+                    };
+                    if (layer == 1) retain_boundary(0, own_input);
                     for (const auto &pair : blocks[group_index]) {
                       if (rank[pair.source] > rank[group_index]) continue;
                       auto local = pair.topology.to(torch::Device(torch::kCUDA, device));
-                      auto input = cache[pair.source][layer - 1][p]
-                          .to(torch::Device(torch::kCUDA, device));
-                      output.add_(local.propagate(input));
+                      torch::Tensor input;
+                      if (pair.source == group_index) {
+                        input = own_input;
+                      } else if (gpu_boundary_cache[pair.source][layer - 1][p].defined()) {
+                        input = gpu_boundary_cache[pair.source][layer - 1][p];
+                        ++gpu_cache_hits[p];
+                      } else {
+                        input = cache[pair.source][layer - 1][p]
+                            .index_select(0, boundary_indices[pair.source])
+                            .to(torch::Device(torch::kCUDA, device));
+                      }
+                      output.add_(GraphChunk::spmm_csc(input, local.column_offset,
+                          local.row_indices, local.forward_weights));
                     }
+                    if (layer < K) retain_boundary(layer, output);
                     return output.to(torch::Device(torch::kCUDA, 0));
                   }));
             }
@@ -427,6 +503,7 @@ class GCN_TP_TD_pipeline_mf_impl {
           }
         }
       }
+      gpu_boundary_cache.clear();
 
       for (auto step = order.rbegin(); step != order.rend(); ++step) {
         const auto group_index = *step;
@@ -491,6 +568,8 @@ class GCN_TP_TD_pipeline_mf_impl {
                 << " val=" << (counts[1] ? correct[1] / counts[1] : 0)
                 << " test=" << (counts[2] ? correct[2] / counts[2] : 0)
                 << " reused_edges=" << reused_edges
+                << " gpu_cache_hits=" <<
+                    std::accumulate(gpu_cache_hits.begin(), gpu_cache_hits.end(), int64_t(0))
                 << std::endl;
     }
   }
@@ -556,6 +635,15 @@ public:
       least_free = std::min(least_free, free_bytes);
     }
     memory_budget_ = least_free * 8 / 10;
+    if (const char *limit = std::getenv("NTS_MF_GPU_BUDGET_MB")) {
+      size_t parsed = 0;
+      const auto mib = std::stoull(limit, &parsed);
+      TORCH_CHECK(parsed == std::string(limit).size() && mib > 0 &&
+                  mib <= std::numeric_limits<size_t>::max() / (1024 * 1024),
+                  "NTS_MF_GPU_BUDGET_MB must be a positive integer");
+      memory_budget_ = std::min(memory_budget_,
+                                static_cast<size_t>(mib) * 1024 * 1024);
+    }
     read_partitions();
     choose_groups();
     train_groups();

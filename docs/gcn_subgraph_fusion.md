@@ -28,6 +28,12 @@ Each epoch shuffles the fixed fused-group order. For each group, propagation
 uses its own edges and incoming edges from groups already computed in that
 epoch; edges from groups not yet computed are skipped. Intermediate P outputs
 are cached on the CPU as contiguous feature slices aligned with each P GPU.
+Each P GPU also retains compact embeddings for vertices with outgoing edges to
+other groups while its cache budget and free-memory reserve allow. Cross-group
+forward blocks index these compact boundary rows; if a GPU entry is absent,
+only those rows are uploaded from the CPU cache. Self-group blocks still use
+the full local slice. The epoch log reports `gpu_cache_hits` for cross-group
+block uses served by the GPU cache.
 The backward pass visits groups in
 reverse order, uses source-grouped CSR to accumulate gradients along the same
 active edges, then recomputes the group's T layers to update their parameters.
@@ -42,6 +48,10 @@ the score counts half of such edges in expectation over shuffled orders.
 The memory check uses 80% of the least free GPU memory and includes all
 incoming CSC/CSR edges, boundary inputs, and estimated T/P activations; it is
 a conservative estimate, not an allocator guarantee.
+Set `NTS_MF_GPU_BUDGET_MB` to a positive MiB value to cap this estimate for
+memory-constrained runs. For example, a 12 MiB cap with the three-GPU Cora
+configuration keeps its two original partitions separate and exercises
+cross-group caching.
 The `MFFusion` log lists the selected groups and estimated savings relative to
 the original partitioning.
 Topology is built once directly into pinned CPU tensors before the timed
@@ -58,9 +68,10 @@ onto GPU 0.
 
 An edge between original partitions becomes an internal edge when those
 partitions are fused. Other cross-group edges are used when their source group
-has already executed in the current epoch. Cached embeddings currently live
-in CPU memory and are uploaded again when needed; retaining the boundary cache
-on each P GPU remains future work. The CPU cache holds the T output and up to
+has already executed in the current epoch. The forward CSC uses compact
+boundary-row indices for cross-group edges, while the source-grouped CSR keeps
+the full source domain for backward gradient aggregation. GPU boundary entries
+are released before the backward pass; the CPU cache holds the T output and up to
 `K - 1` P outputs for all vertices until the epoch's reverse pass, so it needs
 CPU memory proportional to `K * |V| * output_dimension`; backward gradients
 use the same per-GPU slice layout. Its `MF.Epoch` time covers
