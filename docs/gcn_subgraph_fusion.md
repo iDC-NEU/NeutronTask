@@ -13,6 +13,16 @@ For a short three-GPU check, use
 with `configs/gcn_tp_td_pipeline_mf_cora_4gpu_smoke.cfg` to check the
 two-T/two-P path.
 
+The `*_h256_{2l,4l,8l}_4gpu.cfg` files for reddit and ogbn-products use the
+paper's 256-wide hidden layers, 2/4/8 GCN layers, four original partitions,
+and the local reordered datasets. They run five epochs for a local timing
+check; adjust epochs and dataset preprocessing for a full reproduction. The
+older `gcn_tp_td_pipeline_mf_products_4gpu.cfg` uses a 64-wide hidden layer.
+The available Cora metadata contains only two original partitions, whereas
+Section VII-A uses four, so its supplied configs are smoke tests rather than
+paper-matched partitioning. This GCN path does not apply dropout; the new
+configs set `DROP_RATE:0.0` to reflect that behavior.
+
 The input graph and feature, label, and mask files must use the same reordered
 vertex IDs. `<edge-directory>/split_edge/partition.info` supplies the original
 contiguous partitions; `PIPELINENUM` must equal its record count. At least
@@ -53,7 +63,8 @@ Eq. (4)'s boundary-embedding savings with `L` equal to the GNN layer count and
 topology bytes. A cross-group edge is active when its source group runs first;
 the score counts half of such edges in expectation over shuffled orders.
 The memory check uses 80% of the least free GPU memory and includes all
-incoming CSC/CSR edges, boundary inputs, and estimated T/P activations; it is
+incoming CSC/CSR edges, boundary inputs, and all T-layer recomputation
+activations plus estimated P states; it is
 a conservative estimate, not an allocator guarantee.
 Set `NTS_MF_GPU_BUDGET_MB` to a positive MiB value to cap this estimate for
 memory-constrained runs. For example, `NTS_MF_T_GPUS=1` and a 12 MiB cap with

@@ -129,7 +129,7 @@ class GCN_TP_TD_pipeline_mf_impl {
 
   bool fits(const Group &group) const {
     // CSC and CSR use int32 indices and FP32 weights. Reserve space for both
-    // layouts, three propagation states, and temporary CUDA/autograd buffers.
+    // layouts, propagation states, and every T activation kept by recomputation.
     if (group.vertices > std::numeric_limits<int32_t>::max() ||
         group.incoming_edges > std::numeric_limits<int32_t>::max()) return false;
     const long double topology = 16.0L * group.incoming_edges +
@@ -140,8 +140,11 @@ class GCN_TP_TD_pipeline_mf_impl {
         ((output_dim_ + p_devices_ - 1) / p_devices_);
     const long double t_vertices =
         (group.vertices + t_devices_ - 1) / t_devices_;
+    const auto &layers = graph->gnnctx->layer_size;
+    const long double layer_outputs = std::accumulate(
+        layers.begin() + 1, layers.end(), 0.0L);
     const long double t_state = 4.0L * t_vertices *
-        (input_dim_ + 2 * output_dim_ + graph->gnnctx->layer_size[1]);
+        (input_dim_ + 2 * layer_outputs);
     return topology + p_state < memory_budget_ && t_state < memory_budget_;
   }
 
