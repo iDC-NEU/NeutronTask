@@ -127,6 +127,90 @@ class GCN_TP_TD_pipeline_mf_impl {
             static_cast<int64_t>(boundary.size()), incoming_edges};
   }
 
+  std::vector<std::vector<Group>> measure_groups() const {
+    const int partitions = num_pipelines;
+    std::vector<std::vector<Group>> candidates(partitions,
+                                               std::vector<Group>(partitions + 1));
+    if (partitions > 32) {
+      for (int first = 0; first < partitions; ++first)
+        for (int last = first + 1; last <= partitions; ++last)
+          candidates[first][last] = measure(first, last);
+      return candidates;
+    }
+
+    std::vector<uint8_t> partition_of_vertex(graph->vertices);
+    for (int part = 0; part < partitions; ++part)
+      std::fill(partition_of_vertex.begin() + offsets_[part],
+                partition_of_vertex.begin() + offsets_[part + 1], part);
+    std::vector<uint32_t> destination_parts(graph->vertices, 0);
+    std::vector<std::vector<int64_t>> pair_edges(
+        partitions, std::vector<int64_t>(partitions, 0));
+    for (int destination_part = 0; destination_part < partitions;
+         ++destination_part)
+      for (int64_t dst = offsets_[destination_part];
+           dst < offsets_[destination_part + 1]; ++dst)
+        for (int64_t edge = full_rep_graph->column_offset[dst];
+             edge < full_rep_graph->column_offset[dst + 1]; ++edge) {
+          const auto src = full_rep_graph->row_indices[edge];
+          destination_parts[src] |= uint32_t(1) << destination_part;
+          ++pair_edges[destination_part][partition_of_vertex[src]];
+        }
+
+    std::vector<std::vector<int64_t>> edge_prefix(
+        partitions + 1, std::vector<int64_t>(partitions + 1, 0));
+    for (int dst = 0; dst < partitions; ++dst)
+      for (int src = 0; src < partitions; ++src)
+        edge_prefix[dst + 1][src + 1] = pair_edges[dst][src] +
+            edge_prefix[dst][src + 1] + edge_prefix[dst + 1][src] -
+            edge_prefix[dst][src];
+
+    // For a source vertex, an interval needs its embedding from outside only
+    // after the first destination partition it reaches and before its own
+    // partition enters that interval.
+    std::vector<std::vector<int64_t>> boundary_deltas(
+        partitions, std::vector<int64_t>(partitions + 2, 0));
+    for (size_t src = 0; src < destination_parts.size(); ++src) {
+      const auto destinations = destination_parts[src];
+      if (!destinations) continue;
+      const int own_part = partition_of_vertex[src];
+      for (int first = 0; first < partitions; ++first) {
+        const auto remaining = destinations >> first;
+        if (!remaining) break;
+        const int first_destination = first + __builtin_ctz(remaining);
+        const int start_last = first_destination + 1;
+        if (first <= own_part && start_last > own_part) continue;
+        ++boundary_deltas[first][start_last];
+        if (first <= own_part) --boundary_deltas[first][own_part + 1];
+      }
+    }
+
+    for (int first = 0; first < partitions; ++first) {
+      int64_t boundary = 0;
+      for (int last = first + 1; last <= partitions; ++last) {
+        boundary += boundary_deltas[first][last];
+        const int64_t internal = edge_prefix[last][last] -
+            edge_prefix[first][last] - edge_prefix[last][first] +
+            edge_prefix[first][first];
+        candidates[first][last] = {
+            first, last, offsets_[last] - offsets_[first], internal, boundary,
+            full_rep_graph->column_offset[offsets_[last]] -
+                full_rep_graph->column_offset[offsets_[first]]};
+      }
+    }
+    if (graph->vertices <= 5000)
+      for (int first = 0; first < partitions; ++first)
+        for (int last = first + 1; last <= partitions; ++last) {
+          const auto direct = measure(first, last);
+          const auto &fast = candidates[first][last];
+          TORCH_CHECK(fast.vertices == direct.vertices &&
+                      fast.edges == direct.edges &&
+                      fast.boundary == direct.boundary &&
+                      fast.incoming_edges == direct.incoming_edges,
+                      "MF group precomputation differs from direct graph scan");
+        }
+    return candidates;
+  }
+
   bool fits(const Group &group) const {
     // CSC and CSR use int32 indices and FP32 weights. Reserve space for both
     // layouts, propagation states, and every T activation kept by recomputation.
@@ -150,10 +234,11 @@ class GCN_TP_TD_pipeline_mf_impl {
 
   void choose_groups() {
     groups_.clear();
+    const auto candidates = measure_groups();
     std::vector<Group> original;
     original.reserve(num_pipelines);
     for (int i = 0; i < num_pipelines; ++i) {
-      original.push_back(measure(i, i + 1));
+      original.push_back(candidates[i][i + 1]);
       TORCH_CHECK(fits(original.back()), "Partition ", i,
                   " exceeds the MF memory/index budget");
     }
@@ -185,7 +270,7 @@ class GCN_TP_TD_pipeline_mf_impl {
     for (int end = 1; end <= num_pipelines; ++end) {
       for (int begin = 0; begin < end; ++begin) {
         if (!std::isfinite(best[begin])) continue;
-        auto candidate = measure(begin, end);
+        auto candidate = candidates[begin][end];
         if (!fits(candidate)) continue;
         auto value = best[begin] + score(candidate);
         if (value > best[end]) {
