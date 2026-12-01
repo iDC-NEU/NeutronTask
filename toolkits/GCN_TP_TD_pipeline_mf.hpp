@@ -320,14 +320,14 @@ class GCN_TP_TD_pipeline_mf_impl {
         torch::Tensor logits;
         {
           torch::NoGradGuard no_grad;
-          auto encoded = upload_features(feature, first, group.vertices);
-          for (auto *parameter : P)
-            encoded = torch::relu(parameter->forward(encoded));
+          auto transformed = upload_features(feature, first, group.vertices);
+          for (size_t layer = 0; layer + 1 < P.size(); ++layer)
+            transformed = torch::relu(P[layer]->forward(transformed));
           for (int device = 0; device < p_devices_; ++device) {
             const int64_t begin = output_dim_ * device / p_devices_;
             const int64_t width = output_dim_ * (device + 1) / p_devices_ - begin;
             cache[group_index][0][device] =
-                encoded.narrow(1, begin, width).contiguous().cpu();
+                torch::relu(transformed.mm(P.back()->W.narrow(1, begin, width))).cpu();
           }
 
           for (int layer = 1; layer <= K; ++layer) {

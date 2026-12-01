@@ -43,6 +43,9 @@ from that storage, without an intermediate host-side topology copy. Feature
 uploads register only the current group's original host-memory range and copy
 it directly to GPU 0; if CUDA cannot register that range, the transfer uses a
 regular host-to-device copy without allocating another host tensor.
+The last T layer computes each P GPU's output-feature slice directly into a
+contiguous matrix, avoiding a full output matrix and a separate column-packing
+step before the CPU cache.
 
 An edge between original partitions becomes an internal edge when those
 partitions are fused. Other cross-group edges are used when their source group
