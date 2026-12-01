@@ -9,14 +9,21 @@ OMP_NUM_THREADS=4 mpiexec -np 1 ./build/nts \
 ```
 
 For a short three-GPU check, use
-`configs/gcn_tp_td_pipeline_mf_cora_smoke.cfg` instead.
+`configs/gcn_tp_td_pipeline_mf_cora_smoke.cfg` instead. The four-GPU
+`configs/gcn_tp_td_pipeline_mf_cora_4gpu_smoke.cfg` checks the two-T/two-P
+path.
 
 The input graph and feature, label, and mask files must use the same reordered
 vertex IDs. `<edge-directory>/split_edge/partition.info` supplies the original
 contiguous partitions; `PIPELINENUM` must equal its record count. At least
-three visible GPUs are required. GPU 0 runs the T layers and optimizer; GPUs
-1 through `GPUNUM-1` each hold the fused group's topology and propagate a
-disjoint output-feature slice. The logits are gathered on GPU 0 for the loss.
+three visible GPUs are required. The first `max(1, GPUNUM/2)` GPUs run T on
+disjoint vertex rows of each fused group; the remaining GPUs each propagate a
+disjoint output-feature slice. T weights are copied from GPU 0, where their
+gradients and optimizer state are accumulated. The logits are gathered on GPU 0
+for the loss. With three GPUs, this uses one T GPU and two P GPUs; with four
+GPUs, it uses two of each.
+This equal split is a fixed allocation; the sampled performance model in
+Section VI-B of the paper is not yet implemented.
 Each epoch shuffles the fixed fused-group order. For each group, propagation
 uses its own edges and incoming edges from groups already computed in that
 epoch; edges from groups not yet computed are skipped. Intermediate P outputs
@@ -43,9 +50,11 @@ from that storage, without an intermediate host-side topology copy. Feature
 uploads register only the current group's original host-memory range and copy
 it directly to GPU 0; if CUDA cannot register that range, the transfer uses a
 regular host-to-device copy without allocating another host tensor.
-The last T layer computes each P GPU's output-feature slice directly into a
-contiguous matrix, avoiding a full output matrix and a separate column-packing
-step before the CPU cache.
+Each T GPU's last layer computes the P GPUs' output-feature slices directly,
+avoiding a full output matrix and a separate column-packing step. The row
+slices are assembled into contiguous CPU matrices for the P GPUs; the reverse
+pass recomputes T on the same vertex rows and accumulates weight gradients
+onto GPU 0.
 
 An edge between original partitions becomes an internal edge when those
 partitions are fused. Other cross-group edges are used when their source group

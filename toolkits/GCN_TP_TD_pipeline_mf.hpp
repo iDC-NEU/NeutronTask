@@ -46,15 +46,16 @@ class GCN_TP_TD_pipeline_mf_impl {
   std::vector<Group> groups_;
   int64_t input_dim_ = 0;
   int64_t output_dim_ = 0;
+  int t_devices_ = 0;
   int p_devices_ = 0;
   size_t memory_budget_ = 0;
 
   static torch::Tensor upload_features(const torch::Tensor &host_features,
-                                       int64_t first, int64_t count) {
-    c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, 0));
+                                       int64_t first, int64_t count, int device) {
+    c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
     auto source = host_features.narrow(0, first, count);
     auto output = torch::empty(source.sizes(),
-                               source.options().device(torch::Device(torch::kCUDA, 0)));
+                               source.options().device(torch::Device(torch::kCUDA, device)));
     auto *source_bytes = reinterpret_cast<const char *>(source.data_ptr<float>());
     const size_t bytes = source.numel() * sizeof(float);
     const auto page_size = sysconf(_SC_PAGESIZE);
@@ -64,7 +65,7 @@ class GCN_TP_TD_pipeline_mf_impl {
     const auto aligned = address - address % page;
     const auto registered_bytes = (address + bytes - aligned + page - 1) / page * page;
     void *registered = reinterpret_cast<void *>(aligned);
-    auto stream = c10::cuda::getCurrentCUDAStream(0).stream();
+    auto stream = c10::cuda::getCurrentCUDAStream(device).stream();
     const auto status = cudaHostRegister(registered, registered_bytes,
                                          cudaHostRegisterPortable);
     if (status == cudaSuccess) {
@@ -136,7 +137,9 @@ class GCN_TP_TD_pipeline_mf_impl {
         ((output_dim_ + p_devices_ - 1) / p_devices_) * 4 +
         4.0L * group.boundary *
         ((output_dim_ + p_devices_ - 1) / p_devices_);
-    const long double t_state = 4.0L * group.vertices *
+    const long double t_vertices =
+        (group.vertices + t_devices_ - 1) / t_devices_;
+    const long double t_state = 4.0L * t_vertices *
         (input_dim_ + 2 * output_dim_ + graph->gnnctx->layer_size[1]);
     return topology + p_state < memory_budget_ && t_state < memory_budget_;
   }
@@ -320,23 +323,56 @@ class GCN_TP_TD_pipeline_mf_impl {
         torch::Tensor logits;
         {
           torch::NoGradGuard no_grad;
-          auto transformed = upload_features(feature, first, group.vertices);
-          for (size_t layer = 0; layer + 1 < P.size(); ++layer)
-            transformed = torch::relu(P[layer]->forward(transformed));
-          for (int device = 0; device < p_devices_; ++device) {
-            const int64_t begin = output_dim_ * device / p_devices_;
-            const int64_t width = output_dim_ * (device + 1) / p_devices_ - begin;
-            cache[group_index][0][device] =
-                torch::relu(transformed.mm(P.back()->W.narrow(1, begin, width))).cpu();
+          for (int p = 0; p < p_devices_; ++p) {
+            const int64_t width = output_dim_ * (p + 1) / p_devices_ -
+                                  output_dim_ * p / p_devices_;
+            cache[group_index][0][p] =
+                torch::empty({group.vertices, width}, torch::kFloat32);
+          }
+          std::vector<std::future<DeviceSlices>> t_workers;
+          for (int t = 0; t < t_devices_; ++t) {
+            const int64_t row_begin = group.vertices * t / t_devices_;
+            const int64_t row_end = group.vertices * (t + 1) / t_devices_;
+            if (row_begin == row_end) continue;
+            t_workers.emplace_back(std::async(std::launch::async,
+                [&, t, row_begin, row_end, first]() {
+                  torch::NoGradGuard no_grad_worker;
+                  c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, t));
+                  auto transformed = upload_features(
+                      feature, first + row_begin, row_end - row_begin, t);
+                  for (size_t layer = 0; layer + 1 < P.size(); ++layer)
+                    transformed = torch::relu(transformed.mm(
+                        P[layer]->W.to(torch::Device(torch::kCUDA, t))));
+                  DeviceSlices slices;
+                  for (int p = 0; p < p_devices_; ++p) {
+                    const int64_t begin = output_dim_ * p / p_devices_;
+                    const int64_t width = output_dim_ * (p + 1) / p_devices_ - begin;
+                    auto weight = P.back()->W.narrow(1, begin, width)
+                        .to(torch::Device(torch::kCUDA, t));
+                    slices.push_back(torch::relu(transformed.mm(weight)).cpu());
+                  }
+                  return slices;
+                }));
+          }
+          int worker = 0;
+          for (int t = 0; t < t_devices_; ++t) {
+            const int64_t row_begin = group.vertices * t / t_devices_;
+            const int64_t row_end = group.vertices * (t + 1) / t_devices_;
+            if (row_begin == row_end) continue;
+            auto slices = t_workers[worker++].get();
+            for (int p = 0; p < p_devices_; ++p)
+              cache[group_index][0][p].narrow(0, row_begin, row_end - row_begin)
+                  .copy_(slices[p]);
           }
 
           for (int layer = 1; layer <= K; ++layer) {
             std::vector<std::future<torch::Tensor>> workers;
-            for (int device = 1; device <= p_devices_; ++device) {
-              const int64_t width = output_dim_ * device / p_devices_ -
-                                    output_dim_ * (device - 1) / p_devices_;
+            for (int p = 0; p < p_devices_; ++p) {
+              const int device = t_devices_ + p;
+              const int64_t width = output_dim_ * (p + 1) / p_devices_ -
+                                    output_dim_ * p / p_devices_;
               workers.emplace_back(std::async(std::launch::async,
-                  [&, device, width, layer, group_index]() {
+                  [&, device, p, width, layer, group_index]() {
                     torch::NoGradGuard no_grad_worker;
                     c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
                     auto output = torch::zeros(
@@ -346,7 +382,7 @@ class GCN_TP_TD_pipeline_mf_impl {
                     for (const auto &pair : blocks[group_index]) {
                       if (rank[pair.source] > rank[group_index]) continue;
                       auto local = pair.topology.to(torch::Device(torch::kCUDA, device));
-                      auto input = cache[pair.source][layer - 1][device - 1]
+                      auto input = cache[pair.source][layer - 1][p]
                           .to(torch::Device(torch::kCUDA, device));
                       output.add_(local.propagate(input));
                     }
@@ -397,11 +433,12 @@ class GCN_TP_TD_pipeline_mf_impl {
         const auto &group = groups_[group_index];
         for (int layer = K; layer > 0; --layer) {
           if (!gradients[group_index][layer][0].defined()) continue;
-          for (int device = 1; device <= p_devices_; ++device) {
-            const int64_t width = output_dim_ * device / p_devices_ -
-                                  output_dim_ * (device - 1) / p_devices_;
+          for (int p = 0; p < p_devices_; ++p) {
+            const int device = t_devices_ + p;
+            const int64_t width = output_dim_ * (p + 1) / p_devices_ -
+                                  output_dim_ * p / p_devices_;
             c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
-            auto upstream = gradients[group_index][layer][device - 1]
+            auto upstream = gradients[group_index][layer][p]
                 .to(torch::Device(torch::kCUDA, device));
             for (const auto &pair : blocks[group_index]) {
               if (rank[pair.source] > rank[group_index]) continue;
@@ -409,7 +446,7 @@ class GCN_TP_TD_pipeline_mf_impl {
               auto contribution = GraphChunk::spmm_csr(
                   upstream, local.row_offset, local.column_indices,
                   local.backward_weights).cpu();
-              auto &target = gradients[pair.source][layer - 1][device - 1];
+              auto &target = gradients[pair.source][layer - 1][p];
               if (!target.defined())
                 target = torch::zeros({groups_[pair.source].vertices, width},
                                       torch::kFloat32);
@@ -418,14 +455,23 @@ class GCN_TP_TD_pipeline_mf_impl {
           }
         }
         if (gradients[group_index][0][0].defined()) {
-          c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, 0));
-          auto encoded = upload_features(feature, offsets_[group.first], group.vertices);
-          for (auto *parameter : P)
-            encoded = torch::relu(parameter->forward(encoded));
-          std::vector<torch::Tensor> encoded_grads;
-          for (const auto &slice : gradients[group_index][0])
-            encoded_grads.push_back(slice.to(torch::Device(torch::kCUDA, 0)));
-          encoded.backward(torch::cat(encoded_grads, 1));
+          for (int t = 0; t < t_devices_; ++t) {
+            const int64_t row_begin = group.vertices * t / t_devices_;
+            const int64_t row_end = group.vertices * (t + 1) / t_devices_;
+            if (row_begin == row_end) continue;
+            c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, t));
+            auto encoded = upload_features(feature,
+                offsets_[group.first] + row_begin, row_end - row_begin, t);
+            for (auto *parameter : P)
+              encoded = torch::relu(encoded.mm(
+                  parameter->W.to(torch::Device(torch::kCUDA, t))));
+            std::vector<torch::Tensor> encoded_grads;
+            for (const auto &slice : gradients[group_index][0])
+              encoded_grads.push_back(
+                  slice.narrow(0, row_begin, row_end - row_begin)
+                      .to(torch::Device(torch::kCUDA, t)));
+            encoded.backward(torch::cat(encoded_grads, 1));
+          }
         }
       }
       for (auto *parameter : P) {
@@ -497,7 +543,8 @@ public:
                 static_cast<int>(P.size()) == K,
                 "MF requires EPOCHS and PIPELINENUM > 0, GPUNUM >= 3, "
                 "and K equal to the number of NN layers");
-    p_devices_ = num_devices - 1;
+    t_devices_ = std::max(1, num_devices / 2);
+    p_devices_ = num_devices - t_devices_;
     input_dim_ = graph->gnnctx->layer_size.front();
     output_dim_ = graph->gnnctx->layer_size.back();
     TORCH_CHECK(output_dim_ >= p_devices_, "MF needs at least one feature per P GPU");
