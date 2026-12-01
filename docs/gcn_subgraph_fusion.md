@@ -33,7 +33,9 @@ other groups while its cache budget and free-memory reserve allow. Cross-group
 forward blocks index these compact boundary rows; if a GPU entry is absent,
 only those rows are uploaded from the CPU cache. Self-group blocks still use
 the full local slice. The epoch log reports `gpu_cache_hits` for cross-group
-block uses served by the GPU cache.
+block uses served by the GPU cache. A group's full CPU layer output is reduced
+to its boundary rows as soon as the next P layer has consumed it; CPU and GPU
+boundary caches are released before the backward pass.
 The backward pass visits groups in
 reverse order, uses source-grouped CSR to accumulate gradients along the same
 active edges, then recomputes the group's T layers to update their parameters.
@@ -70,11 +72,10 @@ An edge between original partitions becomes an internal edge when those
 partitions are fused. Other cross-group edges are used when their source group
 has already executed in the current epoch. The forward CSC uses compact
 boundary-row indices for cross-group edges, while the source-grouped CSR keeps
-the full source domain for backward gradient aggregation. GPU boundary entries
-are released before the backward pass; the CPU cache holds the T output and up to
-`K - 1` P outputs for all vertices until the epoch's reverse pass, so it needs
-CPU memory proportional to `K * |V| * output_dimension`; backward gradients
-use the same per-GPU slice layout. Its `MF.Epoch` time covers
+the full source domain for backward gradient aggregation. During forward, the
+CPU cache retains `K` compact boundary layers for completed groups and one full
+layer for the current group. Backward gradients use the same per-GPU
+feature-slice layout. Its `MF.Epoch` time covers
 feature/topology uploads, forward, backward, optimizer, and synchronization,
 but excludes graph construction and fusion selection. Compare model outputs
 and timing only against a baseline with the same propagation graph and timer.

@@ -455,7 +455,6 @@ class GCN_TP_TD_pipeline_mf_impl {
                         ++gpu_cache_hits[p];
                       } else {
                         input = cache[pair.source][layer - 1][p]
-                            .index_select(0, boundary_indices[pair.source])
                             .to(torch::Device(torch::kCUDA, device));
                       }
                       output.add_(GraphChunk::spmm_csc(input, local.column_offset,
@@ -471,6 +470,10 @@ class GCN_TP_TD_pipeline_mf_impl {
             if (layer < K)
               for (int device = 0; device < p_devices_; ++device)
                 cache[group_index][layer][device] = pieces[device].cpu();
+            for (int p = 0; p < p_devices_; ++p)
+              cache[group_index][layer - 1][p] =
+                  cache[group_index][layer - 1][p]
+                      .index_select(0, boundary_indices[group_index]);
           }
         }
         for (const auto &pair : blocks[group_index])
@@ -504,6 +507,7 @@ class GCN_TP_TD_pipeline_mf_impl {
         }
       }
       gpu_boundary_cache.clear();
+      cache.clear();
 
       for (auto step = order.rbegin(); step != order.rend(); ++step) {
         const auto group_index = *step;
