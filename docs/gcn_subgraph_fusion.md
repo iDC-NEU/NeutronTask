@@ -20,7 +20,8 @@ disjoint output-feature slice. The logits are gathered on GPU 0 for the loss.
 Each epoch shuffles the fixed fused-group order. For each group, propagation
 uses its own edges and incoming edges from groups already computed in that
 epoch; edges from groups not yet computed are skipped. Intermediate P outputs
-are cached on the CPU for later groups. The backward pass visits groups in
+are cached on the CPU as contiguous feature slices aligned with each P GPU.
+The backward pass visits groups in
 reverse order, uses source-grouped CSR to accumulate gradients along the same
 active edges, then recomputes the group's T layers to update their parameters.
 The epoch log reports how many cross-group edges reused cached embeddings.
@@ -49,7 +50,8 @@ has already executed in the current epoch. Cached embeddings currently live
 in CPU memory and are uploaded again when needed; retaining the boundary cache
 on each P GPU remains future work. The CPU cache holds the T output and up to
 `K - 1` P outputs for all vertices until the epoch's reverse pass, so it needs
-CPU memory proportional to `K * |V| * output_dimension`. Its `MF.Epoch` time covers
+CPU memory proportional to `K * |V| * output_dimension`; backward gradients
+use the same per-GPU slice layout. Its `MF.Epoch` time covers
 feature/topology uploads, forward, backward, optimizer, and synchronization,
 but excludes graph construction and fusion selection. Compare model outputs
 and timing only against a baseline with the same propagation graph and timer.
