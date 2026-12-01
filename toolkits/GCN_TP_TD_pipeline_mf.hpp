@@ -15,6 +15,7 @@
 #include <numeric>
 #include <random>
 #include <unordered_set>
+#include <utility>
 #include <unistd.h>
 
 // Subgraph fusion for the decoupled GCN training path. A fused group owns a
@@ -785,8 +786,9 @@ class GCN_TP_TD_pipeline_mf_impl {
     using Slices = std::vector<torch::Tensor>;
     struct Transformed {
       std::vector<Slices> features;
-      torch::Tensor source_scores;
-      torch::Tensor destination_scores;
+      Slices source_score_shards;
+      Slices destination_score_shards;
+      torch::Tensor boundary_source_scores;
     };
     struct TransformShard {
       Slices features;
@@ -827,8 +829,10 @@ class GCN_TP_TD_pipeline_mf_impl {
       const auto first = offsets_[group.first];
       Transformed result;
       result.features.resize(t_devices_);
-      result.source_scores = torch::empty({group.vertices, K}, torch::kFloat32);
-      result.destination_scores = torch::empty({group.vertices, K}, torch::kFloat32);
+      result.source_score_shards.resize(t_devices_);
+      result.destination_score_shards.resize(t_devices_);
+      result.boundary_source_scores = torch::empty(
+          {boundary_indices[group_index].numel(), K}, torch::kFloat32);
       std::vector<std::future<TransformShard>> workers;
       for (int t = 0; t < t_devices_; ++t) {
         const auto begin = group.vertices * t / t_devices_;
@@ -844,9 +848,9 @@ class GCN_TP_TD_pipeline_mf_impl {
                     parameter->W.to(torch::Device(torch::kCUDA, t))));
               TransformShard shard;
               shard.source_scores = encoded.mm(attention_source_->W.to(
-                  torch::Device(torch::kCUDA, t))).cpu();
+                  torch::Device(torch::kCUDA, t)));
               shard.destination_scores = encoded.mm(attention_destination_->W.to(
-                  torch::Device(torch::kCUDA, t))).cpu();
+                  torch::Device(torch::kCUDA, t)));
               for (int p = 0; p < p_devices_; ++p) {
                 const auto col = output_dim_ * p / p_devices_;
                 const auto width = output_dim_ * (p + 1) / p_devices_ - col;
@@ -862,10 +866,27 @@ class GCN_TP_TD_pipeline_mf_impl {
         if (begin == end) continue;
         auto shard = workers[worker++].get();
         result.features[t] = std::move(shard.features);
-        result.source_scores.narrow(0, begin, end - begin)
-            .copy_(shard.source_scores);
-        result.destination_scores.narrow(0, begin, end - begin)
-            .copy_(shard.destination_scores);
+        result.source_score_shards[t] = std::move(shard.source_scores);
+        result.destination_score_shards[t] = std::move(shard.destination_scores);
+        const auto boundary_count = boundary_indices[group_index].numel();
+        if (boundary_count) {
+          const auto *boundary = boundary_indices[group_index].data_ptr<int64_t>();
+          const auto *first_row = std::lower_bound(boundary, boundary + boundary_count,
+                                                  begin);
+          const auto *last_row = std::lower_bound(first_row, boundary + boundary_count,
+                                                 end);
+          const auto rows = last_row - first_row;
+          if (rows) {
+            auto local = torch::empty({rows}, torch::kInt64);
+            auto *local_data = local.data_ptr<int64_t>();
+            for (int64_t row = 0; row < rows; ++row)
+              local_data[row] = first_row[row] - begin;
+            c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, t));
+            result.boundary_source_scores.narrow(0, first_row - boundary, rows)
+                .copy_(result.source_score_shards[t].index_select(
+                    0, local.to(torch::Device(torch::kCUDA, t))).cpu());
+          }
+        }
       }
       return result;
     };
@@ -886,6 +907,26 @@ class GCN_TP_TD_pipeline_mf_impl {
           output.narrow(0, begin, end - begin).copy_(transformed.features[t][p]);
       }
       return output;
+    };
+    auto assemble_scores = [&](const Transformed &transformed,
+                               size_t group_index, int p) {
+      const int device = t_devices_ + p;
+      c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
+      const auto &group = groups_[group_index];
+      auto options = torch::TensorOptions().dtype(torch::kFloat32)
+          .device(torch::Device(torch::kCUDA, device));
+      auto source = torch::empty({group.vertices, K}, options);
+      auto destination = torch::empty({group.vertices, K}, options);
+      for (int t = 0; t < t_devices_; ++t) {
+        const auto begin = group.vertices * t / t_devices_;
+        const auto end = group.vertices * (t + 1) / t_devices_;
+        if (begin == end) continue;
+        source.narrow(0, begin, end - begin)
+            .copy_(transformed.source_score_shards[t]);
+        destination.narrow(0, begin, end - begin)
+            .copy_(transformed.destination_score_shards[t]);
+      }
+      return std::make_pair(source, destination);
     };
     std::mt19937 shuffle(0);
     std::vector<size_t> order(groups_.size());
@@ -1025,8 +1066,7 @@ class GCN_TP_TD_pipeline_mf_impl {
         auto transformed = pending.get();
         if (step + 1 < order.size())
           pending = std::async(std::launch::async, transform_group, order[step + 1]);
-        source_score_cache[group_index] = transformed.source_scores
-            .index_select(0, boundary_indices[group_index]);
+        source_score_cache[group_index] = transformed.boundary_source_scores;
         std::vector<torch::Tensor> logits_slices;
         for (int p = 0; p < p_devices_; ++p) {
           torch::NoGradGuard no_grad;
@@ -1034,13 +1074,12 @@ class GCN_TP_TD_pipeline_mf_impl {
           c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
           auto topology = upload_topology(group_index, p);
           auto own = assemble(transformed, group_index, p);
+          auto scores = assemble_scores(transformed, group_index, p);
           cache[group_index][0][p] = own.index_select(0,
               boundary_indices[group_index].to(own.device())).cpu();
           for (int layer = 0; layer < K; ++layer) {
-            auto src = transformed.source_scores.narrow(1, layer, 1)
-                .to(own.device());
-            auto dst = transformed.destination_scores.narrow(1, layer, 1)
-                .to(own.device());
+            auto src = scores.first.narrow(1, layer, 1);
+            auto dst = scores.second.narrow(1, layer, 1);
             own = run_layer(group_index, layer, p, own, src, dst,
                             topology, false).output;
             if (layer + 1 < K)
@@ -1081,8 +1120,11 @@ class GCN_TP_TD_pipeline_mf_impl {
         const auto &group = groups_[group_index];
         auto transformed = transform_group(group_index);
         std::vector<DeviceTopology> backward_topology;
+        std::vector<std::pair<torch::Tensor, torch::Tensor>> backward_scores;
         for (int p = 0; p < p_devices_; ++p)
           backward_topology.push_back(upload_topology(group_index, p));
+        for (int p = 0; p < p_devices_; ++p)
+          backward_scores.push_back(assemble_scores(transformed, group_index, p));
         for (int layer = K - 1; layer >= 0; --layer) {
           for (int p = 0; p < p_devices_; ++p) {
             if (!gradients[group_index][layer + 1][p].defined()) continue;
@@ -1093,18 +1135,14 @@ class GCN_TP_TD_pipeline_mf_impl {
             {
               torch::NoGradGuard no_grad;
               for (int previous = 0; previous < layer; ++previous) {
-                auto src = transformed.source_scores.narrow(1, previous, 1)
-                    .to(own.device());
-                auto dst = transformed.destination_scores.narrow(1, previous, 1)
-                    .to(own.device());
+                auto src = backward_scores[p].first.narrow(1, previous, 1);
+                auto dst = backward_scores[p].second.narrow(1, previous, 1);
                 own = run_layer(group_index, previous, p, own, src, dst,
                                 topology, false).output;
               }
             }
-            auto src = transformed.source_scores.narrow(1, layer, 1)
-                .to(own.device());
-            auto dst = transformed.destination_scores.narrow(1, layer, 1)
-                .to(own.device());
+            auto src = backward_scores[p].first.narrow(1, layer, 1);
+            auto dst = backward_scores[p].second.narrow(1, layer, 1);
             auto result = run_layer(group_index, layer, p, own, src, dst,
                                     topology, true);
             if (!result.output.requires_grad()) continue;

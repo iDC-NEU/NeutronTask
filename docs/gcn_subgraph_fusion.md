@@ -24,6 +24,9 @@ T computes all vertex transformations and then the source and destination
 attention projections for each P layer. P combines those projected scores
 over every available incoming edge of a destination group, applies one
 per-destination CSC softmax, and propagates with the resulting edge weights.
+The current group's projected score rows move directly from T GPUs to each
+P GPU; only compact boundary source scores are copied to the CPU for later
+groups.
 Edges from groups not yet processed in the epoch have zero attention. The
 backward pass recomputes each group's P inputs, uses source-grouped CSR for
 feature gradients, and sends score gradients back through the T projections.
