@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <future>
 #include <limits>
 #include <numeric>
 #include <random>
 #include <unordered_set>
+#include <unistd.h>
 
 // Subgraph fusion for the decoupled GCN training path. A fused group owns a
 // contiguous range of the reordered input partitions. Cross-group edges follow
@@ -39,6 +41,37 @@ class GCN_TP_TD_pipeline_mf_impl {
   int64_t output_dim_ = 0;
   int p_devices_ = 0;
   size_t memory_budget_ = 0;
+
+  static torch::Tensor upload_features(const torch::Tensor &host_features,
+                                       int64_t first, int64_t count) {
+    c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, 0));
+    auto source = host_features.narrow(0, first, count);
+    auto output = torch::empty(source.sizes(),
+                               source.options().device(torch::Device(torch::kCUDA, 0)));
+    auto *source_bytes = reinterpret_cast<const char *>(source.data_ptr<float>());
+    const size_t bytes = source.numel() * sizeof(float);
+    const auto page_size = sysconf(_SC_PAGESIZE);
+    TORCH_CHECK(page_size > 0, "Unable to determine host page size");
+    const size_t page = static_cast<size_t>(page_size);
+    const auto address = reinterpret_cast<uintptr_t>(source_bytes);
+    const auto aligned = address - address % page;
+    const auto registered_bytes = (address + bytes - aligned + page - 1) / page * page;
+    void *registered = reinterpret_cast<void *>(aligned);
+    auto stream = c10::cuda::getCurrentCUDAStream(0).stream();
+    const auto status = cudaHostRegister(registered, registered_bytes,
+                                         cudaHostRegisterPortable);
+    if (status == cudaSuccess) {
+      CHECK_CUDA_RESULT(cudaMemcpyAsync(output.data_ptr<float>(), source_bytes,
+                                        bytes, cudaMemcpyHostToDevice, stream));
+      CHECK_CUDA_RESULT(cudaStreamSynchronize(stream));
+      CHECK_CUDA_RESULT(cudaHostUnregister(registered));
+    } else {
+      cudaGetLastError();
+      CHECK_CUDA_RESULT(cudaMemcpy(output.data_ptr<float>(), source_bytes,
+                                   bytes, cudaMemcpyHostToDevice));
+    }
+    return output;
+  }
 
   static int32_t checked_index(int64_t value) {
     TORCH_CHECK(value >= 0 && value <= std::numeric_limits<int32_t>::max(),
@@ -233,8 +266,7 @@ class GCN_TP_TD_pipeline_mf_impl {
         const auto &group = groups_[group_index];
         auto first = offsets_[group.first];
         const auto &block = blocks[group_index];
-        auto encoded = feature.narrow(0, first, group.vertices).to(
-            torch::Device(torch::kCUDA, 0));
+        auto encoded = upload_features(feature, first, group.vertices);
         for (auto *parameter : P)
           encoded = torch::relu(parameter->forward(encoded));
         const bool grad_enabled = torch::GradMode::is_enabled();
