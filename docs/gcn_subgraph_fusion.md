@@ -15,8 +15,9 @@ two-T/two-P path.
 
 The `*_h256_{2l,4l,8l}_4gpu.cfg` files for reddit and ogbn-products use the
 paper's 256-wide hidden layers, 2/4/8 GCN layers, four original partitions,
-and the local reordered datasets. They run five epochs for a local timing
-check; adjust epochs and dataset preprocessing for a full reproduction. The
+and the local reordered datasets. They run 100 epochs for the paper's
+epoch-to-accuracy protocol; verify dataset preprocessing and measured results
+before treating them as a reproduction. The
 older `gcn_tp_td_pipeline_mf_products_4gpu.cfg` uses a 64-wide hidden layer.
 The existing reordered Cora dataset on `/home/hdd` has two original
 partitions, so the older Cora configs are smoke tests. The checked-in
@@ -37,8 +38,8 @@ the four-constraint partitioning weights in `core/metis.hpp`, adds one self
 loop per vertex, and verifies every remapped edge before writing the features,
 labels, and masks. Generated data is local and can be recreated from the
 tracked raw Cora files. The Cora configs use four original partitions, hidden
-width 128, and 2/4/8 GCN layers as in Section VII-A. All new configs run five
-epochs for a local timing check rather than a full paper reproduction. This
+width 128, and 2/4/8 GCN layers as in Section VII-A. These configs also run
+100 epochs; the separate Cora smoke configs remain short checks. This
 GCN path does not apply dropout; the configs set `DROP_RATE:0.0` accordingly.
 
 For attribute-free graphs, `FEATURE_FILE:random` generates reproducible
