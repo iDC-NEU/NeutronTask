@@ -9,7 +9,7 @@
 
 # NeutronTask (VLDB 2025)
 
-**NeutronTask** is a Multi-GPU Graph Neural Networks (GNN) training framework that design GNN task parallelism and task-decoupled GNN training. 
+**NeutronTask** is a Multi-GPU Graph Neural Network (GNN) training framework that designs GNN task parallelism and task-decoupled GNN training. 
 
 NeutronTask has been accepted by VLDB'25, the paper can be view in [NeutronTask](./VLDB'25_paper/NeutronTask.pdf).
 
