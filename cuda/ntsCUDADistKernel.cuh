@@ -197,7 +197,8 @@ __global__ void edge_softmax_forward_block( T_v* msg_output,  T_v* msg_input,
             T_v thread_data=0.0;
             T_v aggregate = 0.0;
             for(VertexId_CUDA eid=rowIdxStart+threadIdx.x;eid<rowIdxEnd;eid+=CUDA_NUM_THREADS_SOFTMAX){
-                thread_data=exp(msg_input[eid]-row_max);
+                thread_data=row_max == -INFINITY ? T_v(0) :
+                    exp(msg_input[eid]-row_max);
                 aggregate += thread_data;
             }
             T_v block_sum = BlockReduce(temp_storage).Sum(aggregate);
@@ -211,7 +212,8 @@ __global__ void edge_softmax_forward_block( T_v* msg_output,  T_v* msg_input,
             aggregate=bcast_value;
  
             for(VertexId_CUDA eid=rowIdxStart+threadIdx.x;eid<rowIdxEnd;eid+=CUDA_NUM_THREADS_SOFTMAX){   
-                msg_output[eid]=exp(msg_input[eid]-row_max)/aggregate;
+                msg_output[eid]=aggregate > 0 ?
+                    exp(msg_input[eid]-row_max)/aggregate : T_v(0);
                 msg_cached[eid]=msg_output[eid];
             }
     }      

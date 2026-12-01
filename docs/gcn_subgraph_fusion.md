@@ -22,8 +22,10 @@ This entry does not implement GAT with subgraph fusion. The existing
 `GAT_Double_Decouple_pipeline` path uses a different execution path and does
 not supply a GAT+SF reproduction. `GraphChunkEdgeSoftmax` in
 `core/GraphChunkCUDA.hpp` supplies a differentiable per-destination CSC
-edge softmax for the future GAT propagation path; it is not yet wired into
-the fused trainer.
+edge softmax. `GraphChunkAttentionPropagation` applies dynamic edge weights
+and uses source-grouped CSR and a CSR-to-CSC edge mapping for its vertex
+gradient. Its edge-weight gradient feeds the softmax backward pass. These
+operators are not yet wired into the fused trainer.
 
 `GCNTPTDpipelineMF` is the training entry in
 `toolkits/GCN_TP_TD_pipeline_mf.hpp`. For example:

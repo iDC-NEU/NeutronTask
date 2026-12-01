@@ -25,6 +25,7 @@ public:
                     column_offset.numel() - 1 <= std::numeric_limits<int32_t>::max() &&
                     scores.size(0) <= std::numeric_limits<int32_t>::max(),
                     "Edge softmax exceeds int32 CUDA indexing");
+        c10::cuda::CUDAGuard guard(scores.device());
         auto probabilities = torch::empty_like(scores);
         CHECK_CUDA_RESULT(cudaStreamSynchronize(
             c10::cuda::getCurrentCUDAStream(scores.get_device()).stream()));
@@ -45,6 +46,7 @@ public:
         torch::autograd::variable_list gradients) {
         auto saved = context->get_saved_variables();
         auto output_gradient = gradients[0].contiguous();
+        c10::cuda::CUDAGuard guard(output_gradient.device());
         auto input_gradient = torch::empty_like(output_gradient);
         CHECK_CUDA_RESULT(cudaStreamSynchronize(
             c10::cuda::getCurrentCUDAStream(output_gradient.get_device()).stream()));
@@ -83,6 +85,61 @@ public:
         auto gradient = GraphChunk::spmm_csr(gradients[0], topology[0], topology[1], topology[2]);
         return {gradient, torch::Tensor(), torch::Tensor(), torch::Tensor(),
                 torch::Tensor(), torch::Tensor(), torch::Tensor()};
+    }
+};
+
+class GraphChunkAttentionPropagation
+    : public torch::autograd::Function<GraphChunkAttentionPropagation> {
+public:
+    static torch::Tensor forward(torch::autograd::AutogradContext *context,
+                                 const torch::Tensor &input,
+                                 const torch::Tensor &attention,
+                                 const torch::Tensor &column_offset,
+                                 const torch::Tensor &row_indices,
+                                 const torch::Tensor &row_offset,
+                                 const torch::Tensor &column_indices,
+                                 const torch::Tensor &edge_destinations,
+                                 const torch::Tensor &csr_edge_ids) {
+        TORCH_CHECK(input.is_cuda() && input.scalar_type() == torch::kFloat32 &&
+                    input.dim() == 2 && input.is_contiguous(),
+                    "Attention propagation requires contiguous CUDA FP32 features");
+        TORCH_CHECK(attention.is_cuda() &&
+                    attention.scalar_type() == torch::kFloat32 &&
+                    attention.dim() == 1 && attention.is_contiguous(),
+                    "Attention propagation requires one CUDA FP32 weight per edge");
+        for (const auto &indices : {column_offset, row_indices, row_offset,
+                                    column_indices, edge_destinations, csr_edge_ids})
+            TORCH_CHECK(indices.is_cuda() && indices.device() == input.device() &&
+                        indices.scalar_type() == torch::kInt32 &&
+                        indices.dim() == 1 && indices.is_contiguous(),
+                        "Attention topology must use contiguous CUDA int32 arrays");
+        TORCH_CHECK(attention.device() == input.device() &&
+                    column_offset.numel() > 0 && row_offset.numel() == input.size(0) + 1 &&
+                    row_indices.numel() == attention.numel() &&
+                    column_indices.numel() == attention.numel() &&
+                    edge_destinations.numel() == attention.numel() &&
+                    csr_edge_ids.numel() == attention.numel(),
+                    "Attention CSC/CSR topology and weights disagree");
+        context->save_for_backward({input, attention, row_indices, row_offset,
+                                    column_indices, edge_destinations,
+                                    csr_edge_ids});
+        return GraphChunk::spmm_csc(input, column_offset, row_indices, attention);
+    }
+
+    static torch::autograd::variable_list backward(
+        torch::autograd::AutogradContext *context,
+        torch::autograd::variable_list gradients) {
+        auto saved = context->get_saved_variables();
+        auto upstream = gradients[0].contiguous();
+        auto csr_weights = saved[1].index_select(0, saved[6].to(torch::kInt64));
+        auto input_gradient = GraphChunk::spmm_csr(
+            upstream, saved[3], saved[4], csr_weights);
+        auto edge_sources = saved[0].index_select(0, saved[2].to(torch::kInt64));
+        auto edge_upstream = upstream.index_select(0, saved[5].to(torch::kInt64));
+        auto attention_gradient = (edge_sources * edge_upstream).sum(1);
+        return {input_gradient, attention_gradient, torch::Tensor(),
+                torch::Tensor(), torch::Tensor(), torch::Tensor(),
+                torch::Tensor(), torch::Tensor()};
     }
 };
 
