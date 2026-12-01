@@ -1,5 +1,22 @@
 # GCN subgraph fusion
 
+This entry implements the paper's subgraph fusion mechanism for GCN. The
+corresponding implementation points are:
+
+| Paper mechanism | Code |
+| --- | --- |
+| Section IV-B: reuse already computed neighbor embeddings and skip unavailable neighbors | `train_groups` uses the epoch's group rank and compact boundary caches. |
+| Section V-A: memory-constrained fusion with a fixed grouping and shuffled epoch order | `measure_groups`, `fits`, and `choose_groups` score contiguous partition groups; `train_groups` shuffles their order. |
+| Section V-B: zero-copy input streaming and dimension-aligned T/P communication | `upload_features`, `GraphChunkSparseBlock::forward_to`/`backward_to`, and direct T-GPU to P-GPU feature-slice copies. |
+| Section V-C: outgoing-neighbor gradient aggregation | Pair blocks build source-grouped CSR; reverse propagation uses `GraphChunk::spmm_csr`. |
+| Sections VI-A and VI-B: T/P decoupling, T recomputation, and GPU allocation | `train_groups` runs T before P and recomputes T in reverse; `choose_task_devices` measures a graph sample to assign T and P GPUs. |
+
+The fusion search currently considers contiguous input partitions, so its
+dynamic-programming result is not a global optimum over every grouping in
+Eq. (4). This entry does not implement GAT with subgraph fusion. The existing
+`GAT_Double_Decouple_pipeline` path uses a different execution path and does
+not supply a GAT+SF reproduction.
+
 `GCNTPTDpipelineMF` is the training entry in
 `toolkits/GCN_TP_TD_pipeline_mf.hpp`. For example:
 
