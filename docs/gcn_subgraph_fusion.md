@@ -59,8 +59,12 @@ The logits are gathered on GPU 0
 for the loss. The `MFSchedule` log records the sample and selected counts.
 Each epoch shuffles the fixed fused-group order. For each group, propagation
 uses its own edges and incoming edges from groups already computed in that
-epoch; edges from groups not yet computed are skipped. Intermediate P outputs
-are cached on the CPU as contiguous feature slices aligned with each P GPU.
+epoch; edges from groups not yet computed are skipped. The T GPUs transform
+the next group while the P GPUs propagate the current group. The next group's T
+result is held in CPU feature slices until its P step begins, so T and P work
+on separate GPU sets with one group of lookahead. `K` must match the number
+of T layer transitions in `LAYERS`. Intermediate P outputs are cached on the
+CPU as contiguous feature slices aligned with each P GPU.
 Each P GPU also retains compact embeddings for vertices with outgoing edges to
 other groups while its cache budget and free-memory reserve allow. Cross-group
 forward blocks index these compact boundary rows; if a GPU entry is absent,

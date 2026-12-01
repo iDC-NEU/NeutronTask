@@ -573,11 +573,57 @@ class GCN_TP_TD_pipeline_mf_impl {
     std::mt19937 shuffle(0);
     std::vector<size_t> order(groups_.size());
     std::iota(order.begin(), order.end(), 0);
+    using DeviceSlices = std::vector<torch::Tensor>;
+    auto transform_group = [&](size_t group_index) {
+      torch::NoGradGuard no_grad;
+      const auto &group = groups_[group_index];
+      const auto first = offsets_[group.first];
+      DeviceSlices output;
+      for (int p = 0; p < p_devices_; ++p) {
+        const int64_t width = output_dim_ * (p + 1) / p_devices_ -
+                              output_dim_ * p / p_devices_;
+        output.push_back(torch::empty({group.vertices, width}, torch::kFloat32));
+      }
+      std::vector<std::future<DeviceSlices>> workers;
+      for (int t = 0; t < t_devices_; ++t) {
+        const int64_t row_begin = group.vertices * t / t_devices_;
+        const int64_t row_end = group.vertices * (t + 1) / t_devices_;
+        if (row_begin == row_end) continue;
+        workers.emplace_back(std::async(std::launch::async,
+            [&, t, row_begin, row_end, first]() {
+              torch::NoGradGuard no_grad_worker;
+              c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, t));
+              auto transformed = upload_features(
+                  feature, first + row_begin, row_end - row_begin, t);
+              for (size_t layer = 0; layer + 1 < P.size(); ++layer)
+                transformed = torch::relu(transformed.mm(
+                    P[layer]->W.to(torch::Device(torch::kCUDA, t))));
+              DeviceSlices slices;
+              for (int p = 0; p < p_devices_; ++p) {
+                const int64_t begin = output_dim_ * p / p_devices_;
+                const int64_t width = output_dim_ * (p + 1) / p_devices_ - begin;
+                auto weight = P.back()->W.narrow(1, begin, width)
+                    .to(torch::Device(torch::kCUDA, t));
+                slices.push_back(torch::relu(transformed.mm(weight)).cpu());
+              }
+              return slices;
+            }));
+      }
+      int worker = 0;
+      for (int t = 0; t < t_devices_; ++t) {
+        const int64_t row_begin = group.vertices * t / t_devices_;
+        const int64_t row_end = group.vertices * (t + 1) / t_devices_;
+        if (row_begin == row_end) continue;
+        auto slices = workers[worker++].get();
+        for (int p = 0; p < p_devices_; ++p)
+          output[p].narrow(0, row_begin, row_end - row_begin).copy_(slices[p]);
+      }
+      return output;
+    };
     for (int epoch = 0; epoch < iterations; ++epoch) {
       std::shuffle(order.begin(), order.end(), shuffle);
       std::vector<size_t> rank(groups_.size());
       for (size_t step = 0; step < order.size(); ++step) rank[order[step]] = step;
-      using DeviceSlices = std::vector<torch::Tensor>;
       std::vector<std::vector<DeviceSlices>> cache(
           groups_.size(), std::vector<DeviceSlices>(K, DeviceSlices(p_devices_)));
       std::vector<std::vector<DeviceSlices>> gpu_boundary_cache(
@@ -592,53 +638,19 @@ class GCN_TP_TD_pipeline_mf_impl {
       double counts[3] = {0, 0, 0};
       int64_t reused_edges = 0;
       auto start = std::chrono::steady_clock::now();
-      for (auto group_index : order) {
+      auto pending_t = std::async(std::launch::async, transform_group,
+                                  order.front());
+      for (size_t step = 0; step < order.size(); ++step) {
+        const auto group_index = order[step];
         const auto &group = groups_[group_index];
         auto first = offsets_[group.first];
         torch::Tensor logits;
         {
           torch::NoGradGuard no_grad;
-          for (int p = 0; p < p_devices_; ++p) {
-            const int64_t width = output_dim_ * (p + 1) / p_devices_ -
-                                  output_dim_ * p / p_devices_;
-            cache[group_index][0][p] =
-                torch::empty({group.vertices, width}, torch::kFloat32);
-          }
-          std::vector<std::future<DeviceSlices>> t_workers;
-          for (int t = 0; t < t_devices_; ++t) {
-            const int64_t row_begin = group.vertices * t / t_devices_;
-            const int64_t row_end = group.vertices * (t + 1) / t_devices_;
-            if (row_begin == row_end) continue;
-            t_workers.emplace_back(std::async(std::launch::async,
-                [&, t, row_begin, row_end, first]() {
-                  torch::NoGradGuard no_grad_worker;
-                  c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, t));
-                  auto transformed = upload_features(
-                      feature, first + row_begin, row_end - row_begin, t);
-                  for (size_t layer = 0; layer + 1 < P.size(); ++layer)
-                    transformed = torch::relu(transformed.mm(
-                        P[layer]->W.to(torch::Device(torch::kCUDA, t))));
-                  DeviceSlices slices;
-                  for (int p = 0; p < p_devices_; ++p) {
-                    const int64_t begin = output_dim_ * p / p_devices_;
-                    const int64_t width = output_dim_ * (p + 1) / p_devices_ - begin;
-                    auto weight = P.back()->W.narrow(1, begin, width)
-                        .to(torch::Device(torch::kCUDA, t));
-                    slices.push_back(torch::relu(transformed.mm(weight)).cpu());
-                  }
-                  return slices;
-                }));
-          }
-          int worker = 0;
-          for (int t = 0; t < t_devices_; ++t) {
-            const int64_t row_begin = group.vertices * t / t_devices_;
-            const int64_t row_end = group.vertices * (t + 1) / t_devices_;
-            if (row_begin == row_end) continue;
-            auto slices = t_workers[worker++].get();
-            for (int p = 0; p < p_devices_; ++p)
-              cache[group_index][0][p].narrow(0, row_begin, row_end - row_begin)
-                  .copy_(slices[p]);
-          }
+          cache[group_index][0] = pending_t.get();
+          if (step + 1 < order.size())
+            pending_t = std::async(std::launch::async, transform_group,
+                                    order[step + 1]);
 
           for (int layer = 1; layer <= K; ++layer) {
             std::vector<std::future<torch::Tensor>> workers;
@@ -835,6 +847,10 @@ public:
                                       graph->config->mask_file);
     }
     const auto &layers = graph->gnnctx->layer_size;
+    TORCH_CHECK(layers.size() >= 2 &&
+                K == static_cast<int>(layers.size()) - 1,
+                "MF GCN requires one P propagation per T layer: K must equal "
+                "the number of layer transitions in LAYERS");
     for (size_t i = 0; i + 1 < layers.size(); ++i) {
       auto *parameter = new Parameter(layers[i], layers[i + 1],
           graph->config->learn_rate, 0.9, 0.999, 1e-9,
