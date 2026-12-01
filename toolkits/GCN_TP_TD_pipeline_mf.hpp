@@ -225,6 +225,139 @@ class GCN_TP_TD_pipeline_mf_impl {
         torch::empty({edges}, floats)};
   }
 
+  void choose_task_devices() {
+    if (const char *override_count = std::getenv("NTS_MF_T_GPUS")) {
+      size_t parsed = 0;
+      const auto requested = std::stoull(override_count, &parsed);
+      TORCH_CHECK(parsed == std::string(override_count).size() &&
+                  requested > 0 && requested < static_cast<size_t>(num_devices) &&
+                  num_devices - requested <= output_dim_,
+                  "NTS_MF_T_GPUS must leave at least one P GPU and one "
+                  "output feature per P GPU");
+      t_devices_ = static_cast<int>(requested);
+      p_devices_ = num_devices - t_devices_;
+      std::cout << "MFSchedule override T=" << t_devices_
+                << " P=" << p_devices_ << std::endl;
+      return;
+    }
+
+    c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, 0));
+    const auto total_edges = full_rep_graph->column_offset[graph->vertices];
+    const int64_t degree = std::max<int64_t>(
+        1, (total_edges + graph->vertices - 1) / graph->vertices);
+    int64_t vertices = std::min<int64_t>(graph->vertices,
+        std::min<int64_t>(4096, std::max<int64_t>(128, 262144 / degree)));
+    while (vertices > 1 && full_rep_graph->column_offset[vertices] > 1048576)
+      vertices /= 2;
+    const int64_t edges = full_rep_graph->column_offset[vertices];
+    TORCH_CHECK(edges > 0, "MF task sample needs at least one graph edge");
+    auto cpu_offsets = torch::empty({vertices + 1}, torch::kInt32);
+    auto cpu_rows = torch::empty({edges}, torch::kInt32);
+    auto cpu_weights = torch::empty({edges}, torch::kFloat32);
+    auto cpu_reverse_offsets = torch::zeros({vertices + 1}, torch::kInt32);
+    auto cpu_columns = torch::empty({edges}, torch::kInt32);
+    auto cpu_reverse_weights = torch::empty({edges}, torch::kFloat32);
+    auto *offsets = cpu_offsets.data_ptr<int32_t>();
+    auto *rows = cpu_rows.data_ptr<int32_t>();
+    auto *weights_data = cpu_weights.data_ptr<float>();
+    auto *reverse_offsets = cpu_reverse_offsets.data_ptr<int32_t>();
+    auto *columns = cpu_columns.data_ptr<int32_t>();
+    auto *reverse_weights_data = cpu_reverse_weights.data_ptr<float>();
+    for (int64_t vertex = 0; vertex <= vertices; ++vertex)
+      offsets[vertex] = checked_index(full_rep_graph->column_offset[vertex]);
+    for (int64_t dst = 0; dst < vertices; ++dst)
+      for (int64_t edge = offsets[dst]; edge < offsets[dst + 1]; ++edge) {
+        const auto src = full_rep_graph->row_indices[edge];
+        rows[edge] = checked_index(src % vertices);
+        const auto src_degree = full_rep_graph->column_offset[src + 1] -
+                                full_rep_graph->column_offset[src];
+        const auto dst_degree = offsets[dst + 1] - offsets[dst];
+        weights_data[edge] = 1.0f / std::sqrt(double(src_degree) * dst_degree);
+        ++reverse_offsets[rows[edge] + 1];
+      }
+    for (int64_t vertex = 1; vertex <= vertices; ++vertex)
+      reverse_offsets[vertex] += reverse_offsets[vertex - 1];
+    std::vector<int32_t> cursor(reverse_offsets, reverse_offsets + vertices);
+    for (int32_t vertex = 0; vertex < vertices; ++vertex)
+      for (int32_t edge = offsets[vertex]; edge < offsets[vertex + 1]; ++edge) {
+        const auto slot = cursor[rows[edge]]++;
+        columns[slot] = vertex;
+        reverse_weights_data[slot] = weights_data[edge];
+      }
+
+    auto cuda0 = torch::Device(torch::kCUDA, 0);
+    auto csc = cpu_offsets.to(cuda0);
+    auto source_rows = cpu_rows.to(cuda0);
+    auto forward_weights = cpu_weights.to(cuda0);
+    auto csr = cpu_reverse_offsets.to(cuda0);
+    auto destination_rows = cpu_columns.to(cuda0);
+    auto reverse_weights = cpu_reverse_weights.to(cuda0);
+    auto feature = torch::rand({vertices, input_dim_},
+                               torch::TensorOptions().device(cuda0));
+    auto embedding = torch::rand({vertices, output_dim_},
+                                 torch::TensorOptions().device(cuda0));
+    std::vector<torch::Tensor> weights;
+    for (auto *parameter : P)
+      weights.push_back(parameter->W.detach().clone().set_requires_grad(true));
+
+    std::vector<double> t_samples, p_samples;
+    for (int trial = 0; trial < 4; ++trial) {
+      CHECK_CUDA_RESULT(cudaDeviceSynchronize());
+      auto start = std::chrono::steady_clock::now();
+      {
+        torch::NoGradGuard no_grad;
+        auto value = feature;
+        for (const auto &weight : weights)
+          value = torch::relu(value.mm(weight));
+      }
+      auto value = feature;
+      for (const auto &weight : weights)
+        value = torch::relu(value.mm(weight));
+      value.sum().backward();
+      CHECK_CUDA_RESULT(cudaDeviceSynchronize());
+      const auto t_seconds = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - start).count();
+      for (auto &weight : weights) weight.grad().zero_();
+
+      CHECK_CUDA_RESULT(cudaDeviceSynchronize());
+      start = std::chrono::steady_clock::now();
+      {
+        torch::NoGradGuard no_grad;
+        auto propagated = embedding;
+        for (int layer = 0; layer < K; ++layer)
+          propagated = GraphChunk::spmm_csc(
+              propagated, csc, source_rows, forward_weights);
+        for (int layer = 0; layer < K; ++layer)
+          propagated = GraphChunk::spmm_csr(
+              propagated, csr, destination_rows, reverse_weights);
+      }
+      CHECK_CUDA_RESULT(cudaDeviceSynchronize());
+      const auto p_seconds = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - start).count();
+      if (trial) {
+        t_samples.push_back(t_seconds);
+        p_samples.push_back(p_seconds);
+      }
+    }
+    std::sort(t_samples.begin(), t_samples.end());
+    std::sort(p_samples.begin(), p_samples.end());
+    const auto t_seconds = t_samples[1];
+    const auto p_seconds = p_samples[1];
+    TORCH_CHECK(std::isfinite(t_seconds) && std::isfinite(p_seconds) &&
+                t_seconds > 0 && p_seconds > 0,
+                "MF task timing did not produce a valid allocation");
+    const int max_p_devices = static_cast<int>(
+        std::min<int64_t>(num_devices - 1, output_dim_));
+    p_devices_ = std::max(1, std::min(max_p_devices,
+        static_cast<int>(std::lround(
+            num_devices * p_seconds / (t_seconds + p_seconds)))));
+    t_devices_ = num_devices - p_devices_;
+    std::cout << "MFSchedule sampled_vertices=" << vertices
+              << " sampled_edges=" << edges << " T=" << t_seconds
+              << " P=" << p_seconds << " T_gpus=" << t_devices_
+              << " P_gpus=" << p_devices_ << std::endl;
+  }
+
   void train_groups() {
     c10::cuda::CUDAGuard gpu0(torch::Device(torch::kCUDA, 0));
     std::vector<int32_t> vertex_group(graph->vertices);
@@ -633,11 +766,10 @@ public:
                 static_cast<int>(P.size()) == K,
                 "MF requires EPOCHS and PIPELINENUM > 0, GPUNUM >= 3, "
                 "and K equal to the number of NN layers");
-    t_devices_ = std::max(1, num_devices / 2);
-    p_devices_ = num_devices - t_devices_;
     input_dim_ = graph->gnnctx->layer_size.front();
     output_dim_ = graph->gnnctx->layer_size.back();
-    TORCH_CHECK(output_dim_ >= p_devices_, "MF needs at least one feature per P GPU");
+    TORCH_CHECK(graph->vertices > 0 && output_dim_ > 0,
+                "MF needs vertices and output features");
     size_t least_free = std::numeric_limits<size_t>::max();
     for (int device = 0; device < num_devices; ++device) {
       c10::cuda::CUDAGuard guard(torch::Device(torch::kCUDA, device));
@@ -646,6 +778,7 @@ public:
       least_free = std::min(least_free, free_bytes);
     }
     memory_budget_ = least_free * 8 / 10;
+    choose_task_devices();
     if (const char *limit = std::getenv("NTS_MF_GPU_BUDGET_MB")) {
       size_t parsed = 0;
       const auto mib = std::stoull(limit, &parsed);

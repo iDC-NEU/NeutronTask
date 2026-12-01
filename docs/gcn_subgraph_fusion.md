@@ -9,21 +9,26 @@ OMP_NUM_THREADS=4 mpiexec -np 1 ./build/nts \
 ```
 
 For a short three-GPU check, use
-`configs/gcn_tp_td_pipeline_mf_cora_smoke.cfg` instead. The four-GPU
-`configs/gcn_tp_td_pipeline_mf_cora_4gpu_smoke.cfg` checks the two-T/two-P
-path.
+`configs/gcn_tp_td_pipeline_mf_cora_smoke.cfg` instead. Set `NTS_MF_T_GPUS=2`
+with `configs/gcn_tp_td_pipeline_mf_cora_4gpu_smoke.cfg` to check the
+two-T/two-P path.
 
 The input graph and feature, label, and mask files must use the same reordered
 vertex IDs. `<edge-directory>/split_edge/partition.info` supplies the original
 contiguous partitions; `PIPELINENUM` must equal its record count. At least
-three visible GPUs are required. The first `max(1, GPUNUM/2)` GPUs run T on
-disjoint vertex rows of each fused group; the remaining GPUs each propagate a
-disjoint output-feature slice. T weights are copied from GPU 0, where their
-gradients and optimizer state are accumulated. The logits are gathered on GPU 0
-for the loss. With three GPUs, this uses one T GPU and two P GPUs; with four
-GPUs, it uses two of each.
-This equal split is a fixed allocation; the sampled performance model in
-Section VI-B of the paper is not yet implemented.
+three visible GPUs are required. A pre-training sample uses the original
+graph's first destination vertices and their real incoming edges and weights;
+source IDs are mapped into the sampled embedding range for timing. It measures
+T forward, recomputation, and backward time and P CSC/CSR propagation time.
+Their ratio selects the T/P GPU counts using Eqs. (12)-(13), rounded to whole
+devices and clamped to leave at least one GPU per task and one output feature
+per P GPU.
+Set `NTS_MF_T_GPUS` to a positive integer to override this count for a fixed
+layout. The first T GPUs run on disjoint vertex rows of each fused group; the
+remaining GPUs each propagate a disjoint output-feature slice. T weights are
+copied from GPU 0, where their gradients and optimizer state are accumulated.
+The logits are gathered on GPU 0
+for the loss. The `MFSchedule` log records the sample and selected counts.
 Each epoch shuffles the fixed fused-group order. For each group, propagation
 uses its own edges and incoming edges from groups already computed in that
 epoch; edges from groups not yet computed are skipped. Intermediate P outputs
@@ -51,9 +56,9 @@ The memory check uses 80% of the least free GPU memory and includes all
 incoming CSC/CSR edges, boundary inputs, and estimated T/P activations; it is
 a conservative estimate, not an allocator guarantee.
 Set `NTS_MF_GPU_BUDGET_MB` to a positive MiB value to cap this estimate for
-memory-constrained runs. For example, a 12 MiB cap with the three-GPU Cora
-configuration keeps its two original partitions separate and exercises
-cross-group caching.
+memory-constrained runs. For example, `NTS_MF_T_GPUS=1` and a 12 MiB cap with
+the three-GPU Cora configuration keep its two original partitions separate and
+exercise cross-group caching.
 The `MFFusion` log lists the selected groups and estimated savings relative to
 the original partitioning.
 Topology is built once directly into pinned CPU tensors before the timed
