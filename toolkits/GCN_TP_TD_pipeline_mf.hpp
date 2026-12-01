@@ -88,6 +88,28 @@ class GCN_TP_TD_pipeline_mf_impl {
     return static_cast<int32_t>(value);
   }
 
+  void generate_random_data() {
+    const int64_t vertices = gnndatum->gnnctx->l_v_num;
+    const int64_t dimensions = gnndatum->gnnctx->layer_size.front();
+    const int64_t labels = gnndatum->gnnctx->label_num;
+    TORCH_CHECK(dimensions > 0 && labels > 0,
+                "MF random data requires input features and output classes");
+    #pragma omp parallel for schedule(static)
+    for (int64_t vertex = 0; vertex < vertices; ++vertex) {
+      uint32_t state = (static_cast<uint32_t>(vertex) + 1u) * 0x9e3779b9u;
+      for (int64_t dimension = 0; dimension < dimensions; ++dimension) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        gnndatum->local_feature[vertex * dimensions + dimension] =
+            static_cast<float>(state >> 8) * (1.0f / 16777216.0f);
+      }
+      gnndatum->local_label[vertex] = state % labels;
+      const int split = vertex % 4;
+      gnndatum->local_mask[vertex] = split == 0 ? 0 : (split == 3 ? 2 : 1);
+    }
+  }
+
   void read_partitions() {
     auto path = graph->config->edge_file;
     auto slash = path.find_last_of('/');
@@ -853,7 +875,7 @@ public:
     TORCH_CHECK(torch::cuda::is_available(), "MF requires CUDA");
     gnndatum = new GNNDatum(graph->gnnctx, graph);
     if (graph->config->feature_file == "random") {
-      gnndatum->random_generate();
+      generate_random_data();
     } else {
       gnndatum->readFeature_Label_Mask(graph->config->feature_file,
                                       graph->config->label_file,

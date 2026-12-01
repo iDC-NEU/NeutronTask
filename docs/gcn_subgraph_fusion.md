@@ -41,6 +41,11 @@ width 128, and 2/4/8 GCN layers as in Section VII-A. All new configs run five
 epochs for a local timing check rather than a full paper reproduction. This
 GCN path does not apply dropout; the configs set `DROP_RATE:0.0` accordingly.
 
+For attribute-free graphs, `FEATURE_FILE:random` generates reproducible
+uniform FP32 features and class labels in vertex ID order. Masks use the
+paper's 25% train, 50% validation, and 25% test split. This MF-specific path
+does not require label or mask input files.
+
 The input graph and feature, label, and mask files must use the same reordered
 vertex IDs. `<edge-directory>/split_edge/partition.info` supplies the original
 contiguous partitions; `PIPELINENUM` must equal its record count. At least
