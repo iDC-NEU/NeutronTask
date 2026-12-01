@@ -1,7 +1,7 @@
-# GCN subgraph fusion
+# GCN and GAT subgraph fusion
 
-This entry implements the paper's subgraph fusion mechanism for GCN. The
-corresponding implementation points are:
+The `GCNTPTDpipelineMF` and `GATTPTDpipelineMF` entries implement the
+paper's subgraph fusion mechanisms. The corresponding points are:
 
 | Paper mechanism | Code |
 | --- | --- |
@@ -10,6 +10,7 @@ corresponding implementation points are:
 | Section V-B: zero-copy input streaming and dimension-aligned T/P communication | `upload_features`, `GraphChunkSparseBlock::forward_to`/`backward_to`, and direct T-GPU to P-GPU feature-slice copies. |
 | Section V-C: outgoing-neighbor gradient aggregation | Pair blocks build source-grouped CSR; reverse propagation uses `GraphChunk::spmm_csr`. |
 | Sections VI-A and VI-B: T/P decoupling, T recomputation, and GPU allocation | `train_groups` runs T before P and recomputes T in reverse; `choose_task_devices` measures a graph sample to assign T and P GPUs. |
+| Section VI-A: GAT edge transformation before propagation | `train_gat_groups` projects source and destination scores on T GPUs before P GPUs gather edge scores, normalize them, and propagate messages. |
 
 For up to four original partitions, and for five to eight partitions when
 `vertices * 2^partitions <= 50 million`, the fusion search evaluates every
