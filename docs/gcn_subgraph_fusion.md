@@ -57,10 +57,12 @@ cross-group caching.
 The `MFFusion` log lists the selected groups and estimated savings relative to
 the original partitioning.
 Topology is built once directly into pinned CPU tensors before the timed
-training epochs. Each P GPU uploads the CSC and CSR tensors asynchronously
+training epochs. Preprocessing counts group-pair edges in one graph pass and
+fills their CSC arrays in a second pass; it then derives source-grouped CSR
+from those arrays. Each P GPU uploads the CSC and CSR tensors asynchronously
 from that storage, without an intermediate host-side topology copy. Feature
-uploads register only the current group's original host-memory range and copy
-it directly to GPU 0; if CUDA cannot register that range, the transfer uses a
+uploads register only the current T GPU's vertex-row range and copy it
+directly to that GPU; if CUDA cannot register that range, the transfer uses a
 regular host-to-device copy without allocating another host tensor.
 Each T GPU's last layer computes the P GPUs' output-feature slices directly,
 avoiding a full output matrix and a separate column-packing step. The row

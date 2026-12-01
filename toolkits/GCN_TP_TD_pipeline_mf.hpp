@@ -209,87 +209,20 @@ class GCN_TP_TD_pipeline_mf_impl {
                 << " incoming_edges=" << group.incoming_edges << std::endl;
   }
 
-  int64_t count_edges(const Group &source, const Group &destination) const {
-    const int64_t src_begin = offsets_[source.first];
-    const int64_t src_end = offsets_[source.last];
-    const int64_t dst_begin = offsets_[destination.first];
-    const int64_t dst_end = offsets_[destination.last];
-    int64_t count = 0;
-    for (int64_t dst = dst_begin; dst < dst_end; ++dst)
-      for (int64_t e = full_rep_graph->column_offset[dst];
-           e < full_rep_graph->column_offset[dst + 1]; ++e) {
-        auto src = full_rep_graph->row_indices[e];
-        if (src >= src_begin && src < src_end) ++count;
-      }
-    return count;
-  }
-
-  GraphChunkSparseBlock build_block(const Group &source,
-                                     const Group &destination,
-                                     int64_t edges,
-                                     const std::vector<int32_t> &boundary_rows,
-                                     const std::vector<int32_t> &boundary_lookup,
-                                     bool cross_group) const {
-    const int64_t src_begin = offsets_[source.first];
-    const int64_t src_end = offsets_[source.last];
-    const int64_t dst_begin = offsets_[destination.first];
-    const int64_t dst_end = offsets_[destination.last];
+  GraphChunkSparseBlock allocate_block(const Group &source,
+                                        const Group &destination,
+                                        int64_t edges) const {
     TORCH_CHECK(edges <= std::numeric_limits<int32_t>::max(),
                 "Fused GraphChunk exceeds int32 CUDA edge indexing");
     auto ints = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
     auto floats = torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(true);
-    GraphChunkSparseBlock block{
-        torch::empty({destination.vertices + 1}, ints),
+    return {
+        torch::zeros({destination.vertices + 1}, ints),
         torch::empty({edges}, ints),
         torch::empty({edges}, floats),
         torch::zeros({source.vertices + 1}, ints),
         torch::empty({edges}, ints),
         torch::empty({edges}, floats)};
-    auto *csc = block.column_offset.data_ptr<int32_t>();
-    auto *rows = block.row_indices.data_ptr<int32_t>();
-    auto *weights = block.forward_weights.data_ptr<float>();
-    auto *csr = block.row_offset.data_ptr<int32_t>();
-    auto *columns = block.column_indices.data_ptr<int32_t>();
-    auto *reverse_weights = block.backward_weights.data_ptr<float>();
-    csc[0] = 0;
-    int64_t edge_count = 0;
-    for (int64_t dst = dst_begin; dst < dst_end; ++dst) {
-      for (int64_t e = full_rep_graph->column_offset[dst];
-           e < full_rep_graph->column_offset[dst + 1]; ++e) {
-        auto src = full_rep_graph->row_indices[e];
-        if (src < src_begin || src >= src_end) continue;
-        const auto source_row = checked_index(src - src_begin);
-        rows[edge_count] = cross_group ? boundary_lookup[source_row] : source_row;
-        TORCH_CHECK(rows[edge_count] >= 0,
-                    "Cross-group source is missing from the boundary index");
-        auto dst_degree = full_rep_graph->column_offset[dst + 1] -
-                          full_rep_graph->column_offset[dst];
-        auto src_degree = full_rep_graph->column_offset[src + 1] -
-                          full_rep_graph->column_offset[src];
-        weights[edge_count] = 1.0f / std::sqrt(double(dst_degree) * src_degree);
-        ++csr[src - src_begin + 1];
-        ++edge_count;
-      }
-      csc[dst - dst_begin + 1] = checked_index(edge_count);
-    }
-    TORCH_CHECK(edge_count == edges,
-                "Fusion edge count changed during block construction");
-    for (int64_t i = 1; i <= source.vertices; ++i) csr[i] += csr[i - 1];
-    // Forward CSC addresses compact boundary rows; backward CSR keeps the full
-    // source domain so OGA writes each source gradient contiguously.
-    std::vector<int32_t> cursor(csr, csr + source.vertices);
-    for (int32_t dst = 0; dst < destination.vertices; ++dst) {
-      for (int32_t e = csc[dst]; e < csc[dst + 1]; ++e) {
-        const auto source_row = cross_group ? boundary_rows[rows[e]] : rows[e];
-        auto slot = cursor[source_row]++;
-        columns[slot] = dst;
-        reverse_weights[slot] = weights[e];
-      }
-    }
-    for (int64_t src = 0; src < source.vertices; ++src)
-      TORCH_CHECK(cursor[src] == csr[src + 1],
-                  "Fusion CSR does not match forward CSC at source ", src);
-    return block;
   }
 
   void train_groups() {
@@ -300,10 +233,13 @@ class GCN_TP_TD_pipeline_mf_impl {
            vertex < offsets_[groups_[group].last]; ++vertex)
         vertex_group[vertex] = checked_index(group);
     std::vector<uint8_t> boundary_flags(graph->vertices, 0);
+    std::vector<std::vector<int64_t>> pair_edges(
+        groups_.size(), std::vector<int64_t>(groups_.size(), 0));
     for (int64_t dst = 0; dst < graph->vertices; ++dst)
       for (int64_t edge = full_rep_graph->column_offset[dst];
            edge < full_rep_graph->column_offset[dst + 1]; ++edge) {
         const auto src = full_rep_graph->row_indices[edge];
+        ++pair_edges[vertex_group[dst]][vertex_group[src]];
         if (vertex_group[src] != vertex_group[dst]) boundary_flags[src] = 1;
       }
     std::vector<std::vector<int32_t>> boundary_rows(groups_.size());
@@ -324,15 +260,86 @@ class GCN_TP_TD_pipeline_mf_impl {
         data[row] = boundary_rows[source][row];
       boundary_indices[source] = indices;
     }
+    struct BuildPointers {
+      int32_t *csc = nullptr;
+      int32_t *rows = nullptr;
+      float *weights = nullptr;
+      int32_t *csr = nullptr;
+      int32_t *columns = nullptr;
+      float *reverse_weights = nullptr;
+      int32_t cursor = 0;
+    };
+    std::vector<std::vector<BuildPointers>> pointers(
+        groups_.size(), std::vector<BuildPointers>(groups_.size()));
     std::vector<std::vector<PairBlock>> blocks(groups_.size());
     for (size_t destination = 0; destination < groups_.size(); ++destination)
       for (size_t source = 0; source < groups_.size(); ++source) {
-        const auto edges = count_edges(groups_[source], groups_[destination]);
-        if (edges)
-          blocks[destination].push_back(
-              {source, edges, build_block(groups_[source], groups_[destination],
-                  edges, boundary_rows[source], boundary_lookup[source],
-                  source != destination)});
+        const auto edges = pair_edges[destination][source];
+        if (!edges) continue;
+        blocks[destination].push_back({source, edges,
+            allocate_block(groups_[source], groups_[destination], edges)});
+        const auto &block = blocks[destination].back().topology;
+        pointers[destination][source] = {
+            block.column_offset.data_ptr<int32_t>(),
+            block.row_indices.data_ptr<int32_t>(),
+            block.forward_weights.data_ptr<float>(),
+            block.row_offset.data_ptr<int32_t>(),
+            block.column_indices.data_ptr<int32_t>(),
+            block.backward_weights.data_ptr<float>(), 0};
+      }
+
+    for (int64_t dst = 0; dst < graph->vertices; ++dst) {
+      const auto destination = vertex_group[dst];
+      const auto destination_row = dst - offsets_[groups_[destination].first];
+      const auto dst_degree = full_rep_graph->column_offset[dst + 1] -
+                              full_rep_graph->column_offset[dst];
+      for (int64_t edge = full_rep_graph->column_offset[dst];
+           edge < full_rep_graph->column_offset[dst + 1]; ++edge) {
+        const auto src = full_rep_graph->row_indices[edge];
+        const auto source = vertex_group[src];
+        const auto source_row = checked_index(
+            src - offsets_[groups_[source].first]);
+        auto &pair = pointers[destination][source];
+        const auto slot = pair.cursor++;
+        pair.rows[slot] = source == destination ? source_row :
+            boundary_lookup[source][source_row];
+        TORCH_CHECK(pair.rows[slot] >= 0,
+                    "Cross-group source is missing from the boundary index");
+        const auto src_degree = full_rep_graph->column_offset[src + 1] -
+                                full_rep_graph->column_offset[src];
+        pair.weights[slot] = 1.0f / std::sqrt(double(dst_degree) * src_degree);
+        ++pair.csc[destination_row + 1];
+        ++pair.csr[source_row + 1];
+      }
+    }
+    for (size_t destination = 0; destination < groups_.size(); ++destination)
+      for (auto &pair : blocks[destination]) {
+        const auto source = pair.source;
+        auto &data = pointers[destination][source];
+        TORCH_CHECK(data.cursor == pair.edges,
+                    "Fusion pair count changed during topology construction");
+        for (int64_t row = 1; row <= groups_[destination].vertices; ++row)
+          data.csc[row] += data.csc[row - 1];
+        for (int64_t row = 1; row <= groups_[source].vertices; ++row)
+          data.csr[row] += data.csr[row - 1];
+        TORCH_CHECK(data.csc[groups_[destination].vertices] == pair.edges &&
+                    data.csr[groups_[source].vertices] == pair.edges,
+                    "Fusion CSC/CSR edge totals disagree");
+        // Forward CSC addresses compact boundary rows; backward CSR keeps the
+        // full source domain so OGA writes source gradients contiguously.
+        std::vector<int32_t> cursor(data.csr,
+                                    data.csr + groups_[source].vertices);
+        for (int32_t dst = 0; dst < groups_[destination].vertices; ++dst)
+          for (int32_t edge = data.csc[dst]; edge < data.csc[dst + 1]; ++edge) {
+            const auto source_row = source == destination ? data.rows[edge] :
+                boundary_rows[source][data.rows[edge]];
+            const auto slot = cursor[source_row]++;
+            data.columns[slot] = dst;
+            data.reverse_weights[slot] = data.weights[edge];
+          }
+        for (int64_t row = 0; row < groups_[source].vertices; ++row)
+          TORCH_CHECK(cursor[row] == data.csr[row + 1],
+                      "Fusion CSR does not match forward CSC at source ", row);
       }
     auto feature = torch::from_blob(gnndatum->local_feature,
         {static_cast<int64_t>(graph->vertices), input_dim_}, torch::kFloat32);
